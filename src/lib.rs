@@ -1,14 +1,17 @@
 pub mod confirm;
 pub mod edid;
 pub mod gamma;
+pub mod known_modes;
 pub mod labels;
 pub mod modes;
 pub mod monitor;
 pub mod night_light;
 
 use core::fmt;
+use known_modes::ModeHistory;
 use lazy_static::lazy_static;
 use log::{debug, error, info, warn};
+use modes::ModeKey;
 use monitor::{LogicalMonitor, Monitor, MonitorApply};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +44,9 @@ lazy_static! {
     /// them reads sway and stores what it read without another one changing
     /// the outputs in between. GetCurrentState never takes it.
     static ref CHANGE_TURN: Mutex<()> = Mutex::new(());
+    /// The mode of each monitor seen on, read when first needed.
+    static ref MODE_HISTORY: Mutex<ModeHistory> =
+        Mutex::new(ModeHistory::load(known_modes::history_path()));
 }
 
 /// How long the user has to keep a persistent change before it is reverted,
@@ -263,7 +269,7 @@ impl DisplayServer {
         let mut manager_obj = self.manager.lock().await;
         match outputs {
             Ok(outputs) => {
-                let (monitors, logical_monitors) = manager_obj.state_of(&outputs);
+                let (monitors, logical_monitors) = manager_obj.state_with_modes_of(&outputs).await;
                 manager_obj.update(monitors, logical_monitors);
             }
             Err(e) => error!("Error getting output information from sway: {e}"),
@@ -352,7 +358,14 @@ impl DisplayServer {
         let kanshi_paths = get_kanshi_paths().await?;
         set_aside_invalid_profiles(&kanshi_paths);
         let outputs = self.sway_connection.lock().await.get_outputs().await?;
-        let (monitors, logical_monitors) = DisplayManager::monitors_of(&outputs);
+        // An output that is already off is offered modes too, so that the
+        // Displays panel can switch it on.
+        let (monitors, logical_monitors) = self
+            .manager
+            .lock()
+            .await
+            .state_with_modes_of(&outputs)
+            .await;
         hold_profiles_for_other_monitors(&kanshi_paths, &connected_outputs(&monitors));
         // The first GetCurrentState, which may come as soon as the name is
         // taken, reports these outputs, at the first serial.
@@ -385,7 +398,8 @@ impl DisplayManager {
         }
     }
 
-    /// Follow sway's outputs: every 700 ms, store them if they changed (see
+    /// Follow sway's outputs: every 700 ms, remember the mode of each that is
+    /// on (see [`ModeHistory`]), store them if they changed (see
     /// [`DisplayManager::update`]), tell the Displays panel, and hold back or
     /// restore the profiles kept to particular monitors.
     ///
@@ -399,7 +413,7 @@ impl DisplayManager {
             let turn = CHANGE_TURN.lock().await;
             let outputs = sway_connection.lock().await.get_outputs().await?;
             let mut manager_obj_lock = manager_obj.lock().await;
-            let display_info = manager_obj_lock.state_of(&outputs);
+            let display_info = manager_obj_lock.state_with_modes_of(&outputs).await;
             // A monitor that went away is a change too.
             let changed = manager_obj_lock.update(display_info.0.clone(), display_info.1.clone());
             if changed {
@@ -408,6 +422,7 @@ impl DisplayManager {
             }
             drop(manager_obj_lock);
             drop(turn);
+            remember_modes(&display_info.0).await;
             if changed {
                 Self::emit_monitors_changed().await?;
                 let kanshi_paths = get_kanshi_paths().await?;
@@ -624,6 +639,18 @@ impl DisplayManager {
         self.logical_monitors = logical_monitors;
     }
 
+    /// [`DisplayManager::state_of`], and a monitor that is off and has no
+    /// modes, reported by sway or known from earlier in this run, is offered
+    /// the mode it was last in while on, or else those its saved kanshi
+    /// profiles set (see `recover_modes`).
+    async fn state_with_modes_of(&self, outputs: &[Output]) -> (Vec<Monitor>, Vec<LogicalMonitor>) {
+        let (mut monitors, logical_monitors) = self.state_of(outputs);
+        if monitors.iter().any(Monitor::has_no_modes) {
+            recover_modes(&mut monitors).await;
+        }
+        (monitors, logical_monitors)
+    }
+
     /// The monitors of sway's `outputs`, and the logical monitors of the
     /// active ones.
     fn monitors_of(outputs: &[Output]) -> (Vec<Monitor>, Vec<LogicalMonitor>) {
@@ -672,6 +699,59 @@ fn same_monitors(a: &[Monitor], b: &[Monitor]) -> bool {
     a.len() == b.len()
         && a.iter()
             .all(|monitor| b.iter().any(|other| other.same_monitor(monitor)))
+}
+
+/// Offer modes for those of `monitors` that are off with no modes, so that
+/// the Displays panel can switch them back on: the mode the monitor was last
+/// in while it was on, else the modes its saved kanshi profiles set, else
+/// [`known_modes::FALLBACK_MODE`].
+async fn recover_modes(monitors: &mut [Monitor]) {
+    let history = MODE_HISTORY.lock().await;
+    for monitor in monitors.iter_mut().filter(|monitor| monitor.has_no_modes()) {
+        if let Some(mode) = history.mode(monitor.identity()) {
+            offer_recovered_modes(monitor, &[mode]);
+        }
+    }
+    drop(history);
+    if !monitors.iter().any(Monitor::has_no_modes) {
+        return;
+    }
+    // Never seen on since the history was started: what the saved profiles
+    // set for it.
+    let profiles = match get_kanshi_paths().await {
+        Ok(paths) => Some(paths.profiles),
+        Err(e) => {
+            warn!("Cannot read the kanshi profiles for the modes of monitors that are off: {e}");
+            None
+        }
+    };
+    for monitor in monitors.iter_mut().filter(|monitor| monitor.has_no_modes()) {
+        let mut modes = profiles.as_deref().map_or_else(Vec::new, |profiles| {
+            known_modes::profile_modes(profiles, &monitor.get_dpy_name(), monitor.connector())
+        });
+        if modes.is_empty() {
+            modes.push(known_modes::FALLBACK_MODE);
+        }
+        offer_recovered_modes(monitor, &modes);
+    }
+}
+
+fn offer_recovered_modes(monitor: &mut Monitor, modes: &[ModeKey]) {
+    info!(
+        "Output {} is off and sway reports no modes for it: offering {modes:?}",
+        monitor.connector()
+    );
+    monitor.offer_modes(modes);
+}
+
+/// Remember the mode of each of `monitors` that is on (see [`ModeHistory`]).
+async fn remember_modes(monitors: &[Monitor]) {
+    let mut history = MODE_HISTORY.lock().await;
+    for monitor in monitors {
+        if let Some(mode) = monitor.current_mode_key() {
+            history.remember(monitor.identity(), mode);
+        }
+    }
 }
 
 impl Default for DisplayManagerProperties {
@@ -2290,7 +2370,8 @@ impl Confirmation {
             let mut manager_obj = self.manager.lock().await;
             match outputs {
                 Ok(outputs) => {
-                    let (monitors, logical_monitors) = manager_obj.state_of(&outputs);
+                    let (monitors, logical_monitors) =
+                        manager_obj.state_with_modes_of(&outputs).await;
                     manager_obj.update(monitors, logical_monitors);
                 }
                 Err(e) => error!("Error getting output information from sway: {e}"),

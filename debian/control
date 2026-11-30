@@ -13,7 +13,7 @@ Homepage: <https://github.com/regolith-linux/regolith-displayd>
 Package: regolith-displayd
 Architecture: any
 Multi-Arch: foreign
-Depends: ${misc:Depends}, ${shlibs:Depends}, fonts-dejavu-core, kanshi, procps
+Depends: ${misc:Depends}, ${shlibs:Depends}, fonts-dejavu-core, kanshi, libglib2.0-bin, procps
 Recommends: gnome-control-center
 Description: Daemon for enabling inter-op between 
   gnome-control-center display panel and sway 

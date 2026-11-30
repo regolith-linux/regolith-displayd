@@ -302,7 +302,7 @@ impl MonitorProperties {
 }
 
 /// Connector types of laptop panels, as Mutter tells them apart.
-fn is_laptop_panel(connector: &str) -> bool {
+pub fn is_laptop_panel(connector: &str) -> bool {
     ["eDP", "LVDS", "DSI"]
         .iter()
         .any(|t| connector.starts_with(t))

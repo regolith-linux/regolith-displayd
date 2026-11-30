@@ -1,0 +1,395 @@
+#!/bin/bash
+# Turn a laptop panel with a stand-in accelerometer on a headless sway:
+# regolith-displayd must claim the accelerometer of net.hadess.SensorProxy on
+# the system bus, report PanelOrientationManaged, turn the panel to the
+# sensor's orientation (and only the panel: its position and the other
+# output's stay), ignore an undefined orientation, hold still while
+# orientation-lock is on and catch up once it is released, turn the panel
+# back after something else turned it, leave it as it is when the sensor
+# service goes away, and claim the accelerometer again when the service comes
+# back. A transform applied through ApplyMonitorsConfig must come out as the
+# picture GNOME draws for it: transform 1 (RandR's "left") is sway's "270".
+#
+# wlroots' headless backend names every output HEADLESS-n, and only eDP,
+# LVDS and DSI connectors are laptop panels. A small preloaded library
+# renames sway's first two outputs eDP-1 and DP-1 as sway creates them; the
+# test is skipped where that doesn't work.
+set -euo pipefail
+
+work=$(mktemp -d)
+export HOME="$work/home" XDG_RUNTIME_DIR="$work/run"
+mkdir -p "$HOME"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+export GSETTINGS_BACKEND=dconf
+unset WAYLAND_DISPLAY SWAYSOCK DISPLAY DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS
+pids=()
+
+cleanup() {
+    if [ -n "${displayd:-}" ]; then
+        pkill -P "$displayd" 2>/dev/null || true
+    fi
+    kill "${sensor:-}" "${pids[@]}" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $*"
+    for log in "$work"/*.log; do
+        echo "--- $log"
+        tail -n 40 "$log"
+    done
+    exit 1
+}
+
+# retry <tries, 0.5 s apart> <command...>
+retry() {
+    local tries=$1
+    shift
+    for _ in $(seq "$tries"); do
+        if "$@"; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+dc() {
+    gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+        --object-path /org/gnome/Mutter/DisplayConfig \
+        --method "org.gnome.Mutter.DisplayConfig.$1" "${@:2}"
+}
+
+managed() {
+    gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+        --object-path /org/gnome/Mutter/DisplayConfig \
+        --method org.freedesktop.DBus.Properties.Get \
+        org.gnome.Mutter.DisplayConfig PanelOrientationManaged \
+        | sed -E 's/^\(<(true|false)>,\)$/\1/'
+}
+
+managed_is() {
+    [ "$(managed)" = "$1" ]
+}
+
+# How often PanelOrientationManaged was announced with <true|false>.
+announced() {
+    grep -c "'PanelOrientationManaged': <$1>" "$work/monitor.log" || true
+}
+
+announced_above() {
+    [ "$(announced "$1")" -gt "$2" ]
+}
+
+# output_field <output> <field>: transform, rect (x,y) or active, as sway
+# reports them.
+output_field() {
+    swaymsg -t get_outputs | python3 -c '
+import json, sys
+out = next((o for o in json.load(sys.stdin) if o["name"] == sys.argv[1]), None)
+if out is None:
+    print("missing")
+elif sys.argv[2] == "rect":
+    print("%d,%d" % (out["rect"]["x"], out["rect"]["y"]))
+elif sys.argv[2] == "active":
+    print(out["active"])
+else:
+    print(out.get("transform") or "normal")' "$1" "$2"
+}
+
+# transform_is <output> <sway transform>
+transform_is() {
+    [ "$(output_field "$1" transform)" = "$2" ]
+}
+
+# active_is <output> <True|False>
+active_is() {
+    [ "$(output_field "$1" active)" = "$2" ]
+}
+
+# The D-Bus transform GetCurrentState reports for <output>'s logical monitor.
+reported_transform() {
+    dc GetCurrentState | grep -oE "[0-9.]+, (uint32 )?[0-9]+, (true|false), \[\('$1'" \
+        | sed -E 's/^[0-9.]+, (uint32 )?([0-9]+), .*/\2/'
+}
+
+reported_transform_is() {
+    [ "$(reported_transform "$1")" = "$2" ]
+}
+
+sensor() {
+    gdbus call --system --dest net.hadess.SensorProxy --object-path /net/hadess/SensorProxy \
+        --method org.regolith.test.FakeSensor.Set "$1" > /dev/null
+}
+
+claims() {
+    if [ -e "$work/claims" ]; then
+        grep -c '^CLAIM ' "$work/claims" || true
+    else
+        echo 0
+    fi
+}
+
+claims_above() {
+    [ "$(claims)" -gt "$1" ]
+}
+
+# stays <seconds> <command...>: <command> holds all along.
+stays() {
+    local tries=$(($1 * 2))
+    shift
+    for _ in $(seq "$tries"); do
+        "$@" || return 1
+        sleep 0.5
+    done
+}
+
+start_sensor() {
+    python3 -W ignore::DeprecationWarning "$work/sensor.py" "$work/claims" "$1" >> "$work/sensor.log" 2>&1 &
+    sensor=$!
+    retry 40 gdbus introspect --system --dest net.hadess.SensorProxy \
+        --object-path /net/hadess/SensorProxy > /dev/null 2>&1 \
+        || fail "the stand-in sensor service did not start"
+}
+
+stop_sensor() {
+    kill "$sensor"
+    wait "$sensor" 2>/dev/null || true
+    sensor=
+}
+
+cat > "$work/names.c" << 'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct wlr_output;
+
+/* Name the n-th output sway sets up after the n-th item of OUTPUT_NAMES. */
+bool wlr_output_init_render(struct wlr_output *output, void *allocator, void *renderer) {
+	static int seen;
+	bool (*real)(struct wlr_output *, void *, void *) = dlsym(RTLD_NEXT, "wlr_output_init_render");
+	void (*set_name)(struct wlr_output *, const char *) = dlsym(RTLD_DEFAULT, "wlr_output_set_name");
+	const char *names = getenv("OUTPUT_NAMES");
+	if (names && set_name) {
+		char *copy = strdup(names), *save = NULL;
+		char *item = strtok_r(copy, ",", &save);
+		for (int i = 0; item && i < seen; i++)
+			item = strtok_r(NULL, ",", &save);
+		if (item)
+			set_name(output, item);
+		free(copy);
+	}
+	seen++;
+	return real(output, allocator, renderer);
+}
+EOF
+gcc -shared -fPIC -o "$work/names.so" "$work/names.c" -ldl || fail "cannot build the output naming library"
+
+# Like iio-sensor-proxy, the stand-in keeps AccelerometerOrientation current
+# only while a client holds a claim. Set() changes what it reports.
+cat > "$work/sensor.py" << 'EOF'
+import sys
+from gi.repository import Gio, GLib
+
+XML = """
+<node>
+  <interface name="net.hadess.SensorProxy">
+    <method name="ClaimAccelerometer"/>
+    <method name="ReleaseAccelerometer"/>
+    <property name="HasAccelerometer" type="b" access="read"/>
+    <property name="AccelerometerOrientation" type="s" access="read"/>
+  </interface>
+  <interface name="org.regolith.test.FakeSensor">
+    <method name="Set"><arg name="orientation" type="s" direction="in"/></method>
+  </interface>
+</node>
+"""
+claims_log, orientation = sys.argv[1], sys.argv[2]
+claims = set()
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def visible():
+    return orientation if claims else "undefined"
+
+
+def announce():
+    bus.emit_signal(None, "/net/hadess/SensorProxy", "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    GLib.Variant("(sa{sv}as)", ("net.hadess.SensorProxy",
+                                                {"AccelerometerOrientation": GLib.Variant("s", visible())},
+                                                [])))
+
+
+def on_call(connection, sender, path, interface, method, params, invocation):
+    global orientation
+    invocation.return_value(None)
+    if method == "ClaimAccelerometer":
+        with open(claims_log, "a") as log:
+            log.write("CLAIM %s\n" % sender)
+        if not claims:
+            claims.add(sender)
+            announce()
+        claims.add(sender)
+    elif method == "ReleaseAccelerometer":
+        claims.discard(sender)
+    elif method == "Set":
+        orientation = params.unpack()[0]
+        if claims:
+            announce()
+
+
+def on_get(connection, sender, path, interface, prop):
+    if prop == "HasAccelerometer":
+        return GLib.Variant("b", True)
+    return GLib.Variant("s", visible())
+
+
+node = Gio.DBusNodeInfo.new_for_xml(XML)
+for interface in node.interfaces:
+    bus.register_object("/net/hadess/SensorProxy", interface, on_call, on_get, None)
+Gio.bus_own_name_on_connection(bus, "net.hadess.SensorProxy", Gio.BusNameOwnerFlags.NONE, None, None)
+GLib.MainLoop().run()
+EOF
+
+# The laptop panel at the right of an external monitor.
+printf '%s\n' 'xwayland disable' \
+    'output DP-1 mode 1920x1080 position 0 0' \
+    'output eDP-1 mode 1280x800 position 1920 0' > "$work/sway.cfg"
+LD_PRELOAD="$work/names.so" OUTPUT_NAMES=eDP-1,DP-1 WLR_HEADLESS_OUTPUTS=2 \
+    sway -c "$work/sway.cfg" > "$work/sway.log" 2>&1 &
+pids+=($!)
+retry 60 compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" > /dev/null || fail "sway did not start"
+SWAYSOCK=$(compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" | head -n 1)
+export SWAYSOCK
+retry 20 swaymsg -t get_outputs > /dev/null || fail "sway IPC not ready"
+WAYLAND_DISPLAY=$(compgen -G "$XDG_RUNTIME_DIR/wayland-*" | grep -v '\.lock$' | head -n 1)
+WAYLAND_DISPLAY=${WAYLAND_DISPLAY##*/}
+[ -n "$WAYLAND_DISPLAY" ] || fail "sway created no wayland socket"
+export WAYLAND_DISPLAY
+if ! retry 20 sh -c '[ "$(swaymsg -t get_outputs | grep -cE "\"name\": \"(eDP|DP)-1\"")" = 2 ]'; then
+    # A sway or wlroots that doesn't set its outputs up through these
+    # functions, or a wlroots without wlr_output_set_name.
+    echo "SKIP: cannot name headless outputs eDP-1 and DP-1 here: $(swaymsg -t get_outputs | grep '"name"' | tr -s ' \n' ' ')"
+    exit 77
+fi
+transform_is eDP-1 normal && [ "$(output_field eDP-1 rect)" = 1920,0 ] && [ "$(output_field DP-1 rect)" = 0,0 ] \
+    || fail "unexpected start layout: $(swaymsg -t get_outputs)"
+echo "ok: sway outputs eDP-1 at 1920,0 and DP-1 at 0,0"
+
+dbus-daemon --session --nofork --print-address=1 > "$work/bus" 2> "$work/dbus.log" &
+pids+=($!)
+dbus-daemon --session --nofork --print-address=1 > "$work/system-bus" 2> "$work/system-dbus.log" &
+pids+=($!)
+retry 20 test -s "$work/bus" || fail "dbus-daemon did not start"
+retry 20 test -s "$work/system-bus" || fail "the second dbus-daemon did not start"
+DBUS_SESSION_BUS_ADDRESS=$(head -n 1 "$work/bus")
+DBUS_SYSTEM_BUS_ADDRESS=$(head -n 1 "$work/system-bus")
+export DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS
+
+gsettings set org.gnome.settings-daemon.peripherals.touchscreen orientation-lock false \
+    || fail "cannot write orientation-lock"
+[ "$(gsettings get org.gnome.settings-daemon.peripherals.touchscreen orientation-lock)" = false ] \
+    || fail "orientation-lock does not read back"
+
+regolith-displayd-init > /dev/null
+kanshi -c "$HOME/.config/regolith3/kanshi/config" > "$work/kanshi.log" 2>&1 &
+pids+=($!)
+
+start_sensor left-up
+
+RUST_LOG=info regolith-displayd > "$work/displayd.log" 2>&1 &
+displayd=$!
+pids+=("$displayd")
+retry 40 gdbus introspect --session --dest org.gnome.Mutter.DisplayConfig \
+    --object-path /org/gnome/Mutter/DisplayConfig > /dev/null 2>&1 \
+    || fail "regolith-displayd did not take its bus name"
+gdbus monitor --session --dest org.gnome.Mutter.DisplayConfig > "$work/monitor.log" 2>&1 &
+pids+=($!)
+
+retry 20 claims_above 0 || fail "regolith-displayd did not claim the accelerometer"
+retry 20 managed_is true || fail "PanelOrientationManaged is '$(managed)', not true"
+echo "ok: the accelerometer is claimed and PanelOrientationManaged is true"
+
+retry 10 transform_is eDP-1 270 || fail "eDP-1 is '$(output_field eDP-1 transform)', not 270, for left-up"
+[ "$(output_field eDP-1 rect)" = 1920,0 ] || fail "eDP-1 moved to $(output_field eDP-1 rect)"
+[ "$(output_field DP-1 rect)" = 0,0 ] && transform_is DP-1 normal \
+    || fail "DP-1 changed: $(output_field DP-1 rect) $(output_field DP-1 transform)"
+retry 10 reported_transform_is eDP-1 1 || fail "GetCurrentState reports transform '$(reported_transform eDP-1)' for eDP-1, not 1"
+echo "ok: left-up turns only eDP-1, to sway's 270 (transform 1), in place"
+
+sensor right-up
+retry 10 transform_is eDP-1 90 || fail "eDP-1 is '$(output_field eDP-1 transform)', not 90, for right-up"
+retry 10 reported_transform_is eDP-1 3 || fail "GetCurrentState reports transform '$(reported_transform eDP-1)' for eDP-1, not 3"
+echo "ok: right-up turns eDP-1 to sway's 90 (transform 3)"
+
+sensor undefined
+stays 2 transform_is eDP-1 90 || fail "an undefined orientation turned eDP-1 to $(output_field eDP-1 transform)"
+echo "ok: an undefined orientation leaves eDP-1 alone"
+
+gsettings set org.gnome.settings-daemon.peripherals.touchscreen orientation-lock true
+sensor bottom-up
+stays 2 transform_is eDP-1 90 || fail "eDP-1 turned to $(output_field eDP-1 transform) while orientation-lock is on"
+gsettings set org.gnome.settings-daemon.peripherals.touchscreen orientation-lock false
+retry 10 transform_is eDP-1 180 || fail "eDP-1 is '$(output_field eDP-1 transform)', not 180, once orientation-lock is off"
+echo "ok: orientation-lock holds eDP-1 still, and its release turns it to bottom-up"
+
+swaymsg -q output eDP-1 transform normal
+retry 10 transform_is eDP-1 180 || fail "eDP-1 stayed '$(output_field eDP-1 transform)' after it was turned from outside"
+echo "ok: eDP-1 is turned back after something else turned it"
+
+# A transform applied through the daemon, on the other output: Mutter's 1
+# (a quarter turn counter-clockwise, RandR's "left") is sway's "270". The
+# outputs stay side by side, DP-1 first, the panel in its orientation.
+layout=$(swaymsg -t get_outputs | python3 -c '
+import json, sys
+names = {"normal": 0, "270": 1, "180": 2, "90": 3}
+x, parts = 0, []
+for out in sorted(json.load(sys.stdin), key=lambda out: out["rect"]["x"]):
+    mode = out["current_mode"]
+    transform = 1 if out["name"] == "DP-1" else names[out["transform"]]
+    parts.append("(%d, 0, 1.0, %d, %s, [(%r, %r, @a{sv} {})])" % (
+        x, transform, "true" if out["name"] == "DP-1" else "false",
+        out["name"], "%dx%d@%gHz" % (mode["width"], mode["height"], mode["refresh"] / 1000)))
+    x += mode["height"] if transform % 2 else mode["width"]
+print("[" + ", ".join(parts) + "]")')
+serial=$(dc GetCurrentState | sed -E 's/^\(uint32 ([0-9]+),.*/\1/')
+dc ApplyMonitorsConfig "$serial" 1 "$layout" "@a{sv} {}" > /dev/null || fail "a temporary Apply turning DP-1 failed"
+retry 10 transform_is DP-1 270 || fail "transform 1 on DP-1 is sway's '$(output_field DP-1 transform)', not 270"
+retry 10 reported_transform_is DP-1 1 || fail "GetCurrentState reports transform '$(reported_transform DP-1)' for DP-1, not 1"
+echo "ok: an Apply of transform 1 is sway's 270 and reads back as 1"
+
+before=$(announced false)
+stop_sensor
+retry 20 managed_is false || fail "PanelOrientationManaged is '$(managed)' after the sensor service left"
+retry 20 announced_above false "$before" || fail "no PropertiesChanged for PanelOrientationManaged false"
+stays 2 transform_is eDP-1 180 || fail "eDP-1 turned to $(output_field eDP-1 transform) when the sensor service left"
+echo "ok: the sensor service leaving announces PanelOrientationManaged false and leaves eDP-1 as it is"
+
+before=$(claims)
+before_true=$(announced true)
+start_sensor normal
+retry 20 claims_above "$before" || fail "regolith-displayd did not claim the accelerometer of the new sensor service"
+retry 10 transform_is eDP-1 normal || fail "eDP-1 is '$(output_field eDP-1 transform)', not normal, with the new sensor service"
+retry 20 announced_above true "$before_true" || fail "no PropertiesChanged for PanelOrientationManaged true"
+echo "ok: the accelerometer is claimed again when the sensor service comes back, and eDP-1 follows it"
+
+swaymsg -q output eDP-1 disable || true
+if retry 10 active_is eDP-1 False; then
+    sensor left-up
+    stays 2 active_is eDP-1 False || fail "turning the device enabled eDP-1"
+    managed_is true || fail "PanelOrientationManaged is '$(managed)' with eDP-1 disabled"
+    swaymsg -q output eDP-1 enable
+    retry 10 transform_is eDP-1 270 || fail "eDP-1 is '$(output_field eDP-1 transform)', not 270, once enabled again"
+    echo "ok: a disabled eDP-1 stays disabled, and is turned once enabled"
+else
+    # sway 1.7 (Ubuntu 22.04) cannot disable a headless output.
+    echo "note: sway cannot disable a headless output here, disabled-panel checks skipped"
+fi
+
+kill -0 "$displayd" || fail "regolith-displayd exited"
+echo "PASS"

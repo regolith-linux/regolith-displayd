@@ -2583,7 +2583,7 @@ mod confirm_tests {
         assert_eq!(
             manager.sway_commands(&config),
             [
-                "output \"HEADLESS-1\" enable mode 1024x768@60Hz position 0 0 scale 1 transform 270",
+                "output \"HEADLESS-1\" enable mode 1024x768@60Hz position 0 0 scale 1 transform 90",
                 "output \"HEADLESS-2\" disable",
             ]
         );

@@ -391,6 +391,8 @@ impl DisplayManager {
     ///
     /// sway is read without holding the state, so that GetCurrentState
     /// answers even while sway is slow to.
+    ///
+    /// Returns only on an error, such as the sway IPC connection breaking.
     pub async fn watch_changes(
         manager_obj: Arc<Mutex<DisplayManager>>,
         sway_connection: Arc<Mutex<Connection>>,

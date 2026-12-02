@@ -189,6 +189,12 @@ impl Monitor {
         &self.description.0
     }
 
+    /// The monitor as GetCurrentState identifies it: connector, vendor,
+    /// product and serial, as sway reports them.
+    pub fn description(&self) -> &(String, String, String, String) {
+        &self.description
+    }
+
     /// Whether a kanshi profile names this monitor by its connector name
     /// (e.g. "DP-1"), given all the `connected` monitors, rather than by its
     /// description ("make model serial"), which follows the monitor to any

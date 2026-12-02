@@ -7,6 +7,7 @@ pub mod known_modes;
 pub mod labels;
 pub mod modes;
 pub mod monitor;
+pub mod monitors_xml;
 pub mod night_light;
 pub mod orientation;
 pub mod xwayland;
@@ -451,6 +452,13 @@ impl DisplayServer {
         }
     }
 
+    /// The primary chosen by the last Apply, shared with
+    /// [`DisplayManager::watch_changes_with_primary`], which sets it when it
+    /// applies a configuration from monitors.xml.
+    pub fn primary_choice(&self) -> Arc<Mutex<Option<PrimaryChoice>>> {
+        Arc::clone(&self.primary)
+    }
+
     pub async fn run_server(self) -> Result<(), Box<dyn Error>> {
         info!("Starting display daemon");
         // kanshi starts after this daemon: make sure it can load the profiles,
@@ -523,9 +531,25 @@ impl DisplayManager {
     pub async fn watch_changes(
         manager_obj: Arc<Mutex<DisplayManager>>,
         sway_connection: Arc<Mutex<Connection>>,
+        orientation: watch::Receiver<orientation::State>,
+    ) -> Result<(), Box<dyn Error>> {
+        Self::watch_changes_with_primary(manager_obj, sway_connection, orientation, Arc::default())
+            .await
+    }
+
+    /// [`DisplayManager::watch_changes`], which also applies GNOME's
+    /// monitors.xml when the daemon starts and whenever the set of connected
+    /// monitors changes (see [`DisplayManager::apply_monitors_xml`]), and
+    /// makes its primary the one `primary` remembers.
+    pub async fn watch_changes_with_primary(
+        manager_obj: Arc<Mutex<DisplayManager>>,
+        sway_connection: Arc<Mutex<Connection>>,
         mut orientation: watch::Receiver<orientation::State>,
+        primary: Arc<Mutex<Option<PrimaryChoice>>>,
     ) -> Result<(), Box<dyn Error>> {
         let mut managed = false;
+        // The monitors (GNOME's identities) monitors.xml was last looked up for.
+        let mut looked_up: Option<Vec<monitors_xml::MonitorSpec>> = None;
         loop {
             let turn = CHANGE_TURN.lock().await;
             let outputs = sway_connection.lock().await.get_outputs().await?;
@@ -564,6 +588,22 @@ impl DisplayManager {
                     if let Err(e) = reload_kanshi().await {
                         error!("Error reloading kanshi configuration: {e}");
                     }
+                }
+            }
+            // The outputs sway has at start-up are the first state, not a
+            // change, so the first look counts too.
+            if changed || looked_up.is_none() {
+                let key = monitors_xml::key_of(&monitors_xml::connected(&display_info.0));
+                if looked_up.as_ref() != Some(&key) {
+                    looked_up = Some(key);
+                    let kanshi_paths = get_kanshi_paths().await?;
+                    Self::apply_monitors_xml(
+                        &manager_obj,
+                        &sway_connection,
+                        &primary,
+                        &kanshi_paths,
+                    )
+                    .await?;
                 }
             }
             tokio::select! {
@@ -636,6 +676,65 @@ impl DisplayManager {
             Err(e) => error!("Error getting output information from sway: {e}"),
         }
         true
+    }
+
+    /// Apply the configuration GNOME's monitors.xml has for the connected
+    /// monitors, as the X11 session would, unless a profile saved by a kept
+    /// Apply exists for them: kanshi applies that one. Its primary becomes
+    /// the one GetCurrentState reports. Nothing is saved.
+    ///
+    /// Like an Apply, it takes the change turn, and replaces a persistent
+    /// change still awaiting an answer. If sway refuses the configuration,
+    /// the outputs go back to how they were.
+    ///
+    /// Returns an error only if sway can't be read, or MonitorsChanged
+    /// can't be emitted.
+    async fn apply_monitors_xml(
+        manager_obj: &Mutex<DisplayManager>,
+        sway_connection: &Mutex<Connection>,
+        primary: &Mutex<Option<PrimaryChoice>>,
+        kanshi_paths: &KanshiPaths,
+    ) -> Result<(), Box<dyn Error>> {
+        let turn = CHANGE_TURN.lock().await;
+        let manager = manager_obj.lock().await;
+        let saved = manager.has_saved_profile(kanshi_paths);
+        let connected = monitors_xml::connected(&manager.monitors);
+        drop(manager);
+        if saved {
+            info!("A kanshi profile exists for these monitors: monitors.xml is not used");
+            return Ok(());
+        }
+        let Some(plan) = monitors_xml::find_configuration(&connected) else {
+            return Ok(());
+        };
+        let commands = plan.sway_commands();
+        let previous = restore_commands(&sway_connection.lock().await.get_outputs().await?);
+        if let Err(e) = run_sway(sway_connection, &commands).await {
+            error!("Error applying the configuration from monitors.xml: {e}");
+            if let Err(e) = run_sway(sway_connection, &previous).await {
+                error!("Error restoring the configuration: {e}");
+            }
+            return Ok(());
+        }
+        info!(
+            "Applied the configuration from monitors.xml: {}",
+            commands.join("; ")
+        );
+        if PENDING.lock().await.take().is_some() {
+            info!("The configuration from monitors.xml replaces the one awaiting confirmation");
+        }
+        let outputs = sway_connection.lock().await.get_outputs().await?;
+        let mut manager = manager_obj.lock().await;
+        let (monitors, logical_monitors) = manager.state_with_modes_of(&outputs).await;
+        manager.update(monitors, logical_monitors);
+        if let Some(connector) = plan.primary() {
+            *primary.lock().await = Some((monitor_set(&manager.monitors), connector.to_string()));
+        }
+        display_event();
+        drop(manager);
+        drop(turn);
+        Self::emit_monitors_changed().await?;
+        Ok(())
     }
 
     /// The kanshi profile that applies `config` to the connected monitors:
@@ -807,6 +906,19 @@ impl DisplayManager {
                     .is_some_and(|lines| {
                         names_each_once(lines, &names, &mut vec![false; names.len()])
                     })
+            })
+    }
+
+    /// Whether a profile is saved for the connected monitors: under the name
+    /// it has now, or, until it is saved again, the profile that earlier
+    /// versions saved for them under another file name, which kanshi still
+    /// loads.
+    fn has_saved_profile(&self, paths: &KanshiPaths) -> bool {
+        let (profile_name, _) = self.kanshi_profile_name();
+        paths.profiles.join(profile_name).exists()
+            || self.earlier_profile_name().is_some_and(|earlier| {
+                fs::read_to_string(paths.profiles.join(earlier))
+                    .is_ok_and(|profile| self.is_earlier_profile(&profile))
             })
     }
 
@@ -1364,7 +1476,7 @@ const PINNED_OUTPUT: &str = "# regolith-displayd: output";
 
 /// A primary monitor chosen by an Apply: the connectors of the monitors it was
 /// made for, and the connector of the primary.
-type PrimaryChoice = (Vec<String>, String);
+pub type PrimaryChoice = (Vec<String>, String);
 
 /// The comment that records, in a kanshi profile, which output is primary.
 const PRIMARY_OUTPUT: &str = "# regolith-displayd: primary";

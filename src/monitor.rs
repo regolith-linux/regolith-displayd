@@ -50,7 +50,12 @@ pub struct MonitorProperties {
     name: Option<String>,
 }
 
-#[derive(FromPrimitive, PartialEq, Eq)]
+/// A monitor's rotation and reflection, numbered as Mutter's DisplayConfig
+/// (and the Wayland `wl_output` transform) numbers them: the picture is
+/// turned counter-clockwise by a quarter turn per step, so `Left` (90°)
+/// is RandR's "left" in the X11 session. (The Displays panel names the way
+/// the monitor stands instead: it calls `Left` "Portrait Right".)
+#[derive(FromPrimitive, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum MonitorTransform {
     Normal = 0,
     Left = 1,
@@ -297,7 +302,7 @@ impl MonitorProperties {
 }
 
 /// Connector types of laptop panels, as Mutter tells them apart.
-fn is_laptop_panel(connector: &str) -> bool {
+pub fn is_laptop_panel(connector: &str) -> bool {
     ["eDP", "LVDS", "DSI"]
         .iter()
         .any(|t| connector.starts_with(t))
@@ -340,16 +345,21 @@ impl MonitorTransform {
     pub fn from_u32(transform: u32) -> Option<MonitorTransform> {
         num::FromPrimitive::from_u32(transform)
     }
+    /// The transform sway's IPC reports, in Mutter's numbering. sway names
+    /// the rotation clockwise ("The rotation is performed clockwise",
+    /// sway-output(5)), so a picture turned counter-clockwise by a quarter
+    /// turn, Mutter's 90° (`Left`), is sway's "270", and Mutter's 270°
+    /// (`Right`) is sway's "90".
     pub fn from_sway(sway_transform: &Option<String>) -> MonitorTransform {
         match sway_transform {
             Some(str) => match str.as_str() {
-                "90" => MonitorTransform::Left,
+                "270" => MonitorTransform::Left,
                 "180" => MonitorTransform::Down,
-                "270" => MonitorTransform::Right,
+                "90" => MonitorTransform::Right,
                 "flipped" => MonitorTransform::Flipped,
-                "flipped-90" => MonitorTransform::FlippedLeft,
+                "flipped-270" => MonitorTransform::FlippedLeft,
                 "flipped-180" => MonitorTransform::FlippedDown,
-                "flipped-270" => MonitorTransform::FlippedRight,
+                "flipped-90" => MonitorTransform::FlippedRight,
                 _ => MonitorTransform::Normal,
             },
             _ => MonitorTransform::Normal,
@@ -357,25 +367,9 @@ impl MonitorTransform {
     }
 
     /// The transform as a kanshi profile names it. kanshi sets it through
-    /// wlr-output-management, which names the quarter turns the other way
-    /// round from sway's IPC: kanshi's "270" is what sway reports as "90".
+    /// wlr-output-management, which uses the Wayland numbering, Mutter's:
+    /// kanshi's "90" is `Left`, which sway then reports as "270".
     pub fn to_kanshi(self) -> &'static str {
-        use MonitorTransform::*;
-        match self {
-            Normal => "normal",
-            Right => "90",
-            Down => "180",
-            Left => "270",
-            Flipped => "flipped",
-            FlippedRight => "flipped-90",
-            FlippedDown => "flipped-180",
-            FlippedLeft => "flipped-270",
-        }
-    }
-
-    /// The transform as sway's IPC names it, in `get_outputs` and in the
-    /// `output ... transform` command: the inverse of [`Self::from_sway`].
-    pub fn to_sway(self) -> &'static str {
         use MonitorTransform::*;
         match self {
             Normal => "normal",
@@ -386,6 +380,22 @@ impl MonitorTransform {
             FlippedLeft => "flipped-90",
             FlippedDown => "flipped-180",
             FlippedRight => "flipped-270",
+        }
+    }
+
+    /// The transform as sway's IPC names it, in `get_outputs` and in the
+    /// `output ... transform` command: the inverse of [`Self::from_sway`].
+    pub fn to_sway(self) -> &'static str {
+        use MonitorTransform::*;
+        match self {
+            Normal => "normal",
+            Left => "270",
+            Down => "180",
+            Right => "90",
+            Flipped => "flipped",
+            FlippedLeft => "flipped-270",
+            FlippedDown => "flipped-180",
+            FlippedRight => "flipped-90",
         }
     }
 }
@@ -760,10 +770,50 @@ mod tests {
             let sway = Some(t.to_sway().to_string());
             assert_eq!(MonitorTransform::from_sway(&sway) as u32, transform);
         }
-        assert_eq!(MonitorTransform::Left.to_sway(), "90");
-        assert_eq!(MonitorTransform::Left.to_kanshi(), "270");
-        assert_eq!(MonitorTransform::FlippedRight.to_sway(), "flipped-270");
-        assert_eq!(MonitorTransform::FlippedRight.to_kanshi(), "flipped-90");
+        assert_eq!(MonitorTransform::Left.to_sway(), "270");
+        assert_eq!(MonitorTransform::Left.to_kanshi(), "90");
+        assert_eq!(MonitorTransform::FlippedRight.to_sway(), "flipped-90");
+        assert_eq!(MonitorTransform::FlippedRight.to_kanshi(), "flipped-270");
+    }
+
+    #[test]
+    fn transforms_are_numbered_as_in_mutter() {
+        // Mutter's (and wl_output's) numbering: 1 is a quarter turn
+        // counter-clockwise, which sway's IPC, turning clockwise, calls 270.
+        let sway = [
+            "normal",
+            "270",
+            "180",
+            "90",
+            "flipped",
+            "flipped-270",
+            "flipped-180",
+            "flipped-90",
+        ];
+        for (transform, name) in sway.iter().enumerate() {
+            let t = MonitorTransform::from_u32(transform as u32).unwrap();
+            assert_eq!(t.to_sway(), *name);
+            assert_eq!(MonitorTransform::from_sway(&Some(name.to_string())), t);
+        }
+        // wlr-output-management, and so kanshi, numbers them as Mutter does.
+        let kanshi = [
+            "normal",
+            "90",
+            "180",
+            "270",
+            "flipped",
+            "flipped-90",
+            "flipped-180",
+            "flipped-270",
+        ];
+        for (transform, name) in kanshi.iter().enumerate() {
+            assert_eq!(
+                MonitorTransform::from_u32(transform as u32)
+                    .unwrap()
+                    .to_kanshi(),
+                *name
+            );
+        }
     }
 
     #[test]
@@ -786,7 +836,7 @@ mod tests {
         };
         assert_eq!(
             apply("1920x1080@59.951Hz", 1).sway_command(&monitor).as_deref(),
-            Some("output \"HEADLESS-1\" enable mode 1920x1080@59.951Hz position 100 -20 scale 1.5 transform 90")
+            Some("output \"HEADLESS-1\" enable mode 1920x1080@59.951Hz position 100 -20 scale 1.5 transform 270")
         );
         assert_eq!(
             apply("1600x1000@0Hz", 0).sway_command(&monitor).as_deref(),

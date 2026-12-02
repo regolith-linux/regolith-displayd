@@ -6,13 +6,14 @@ pub mod labels;
 pub mod modes;
 pub mod monitor;
 pub mod night_light;
+pub mod orientation;
 
 use core::fmt;
 use known_modes::ModeHistory;
 use lazy_static::lazy_static;
 use log::{debug, error, info, warn};
 use modes::ModeKey;
-use monitor::{LogicalMonitor, Monitor, MonitorApply};
+use monitor::{LogicalMonitor, Monitor, MonitorApply, MonitorTransform};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -30,7 +31,7 @@ use std::{
 };
 use swayipc_async::{Connection, Output};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 use tokio::time::Instant;
 use zbus::{dbus_interface, ConnectionBuilder, SignalContext};
 use zvariant::{DeserializeDict, SerializeDict, Type};
@@ -84,6 +85,9 @@ struct Confirmation {
     previous_primary: Option<PrimaryChoice>,
     profile_name: String,
     profile_buf: Vec<u8>,
+    /// The accelerometer and the rotation lock: a revert turns the laptop
+    /// panel to the sensor's orientation again.
+    orientation: watch::Receiver<orientation::State>,
 }
 
 /// Stores configrations, interacts with sway IPC and monitors hardware changes
@@ -103,6 +107,8 @@ pub struct DisplayServer {
     /// The primary monitor chosen by the last Apply (see [`PrimaryChoice`]).
     /// A persistent change that is reverted brings the previous one back.
     primary: Arc<Mutex<Option<PrimaryChoice>>>,
+    /// The accelerometer and the rotation lock (see [`orientation`]).
+    orientation: watch::Receiver<orientation::State>,
 }
 
 #[derive(Debug, Clone, SerializeDict, DeserializeDict, Type, PartialEq)]
@@ -302,6 +308,7 @@ impl DisplayServer {
                 previous_primary,
                 profile_name,
                 profile_buf,
+                orientation: self.orientation.clone(),
             };
             tokio::spawn(confirmation.run(cancel_rx, ready_tx));
             ready = Some(ready_rx);
@@ -336,6 +343,16 @@ impl DisplayServer {
         true
     }
 
+    /// Whether this daemon turns the laptop panel with the device: while the
+    /// sensor service has an accelerometer and a laptop panel is connected,
+    /// on or off, as in GNOME. Changes are announced by the watcher (see
+    /// [`DisplayManager::watch_changes`]).
+    #[dbus_interface(property)]
+    pub async fn panel_orientation_managed(&self) -> bool {
+        let has_accelerometer = self.orientation.borrow().has_accelerometer;
+        has_accelerometer && self.manager.lock().await.has_laptop_panel()
+    }
+
     #[dbus_interface(signal)]
     pub async fn monitors_changed(&self, ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 }
@@ -344,11 +361,13 @@ impl DisplayServer {
     pub async fn new(
         manager: Arc<Mutex<DisplayManager>>,
         sway_connection: Arc<Mutex<Connection>>,
+        orientation: watch::Receiver<orientation::State>,
     ) -> DisplayServer {
         DisplayServer {
             manager,
             sway_connection,
             primary: Arc::new(Mutex::new(None)),
+            orientation,
         }
     }
     pub async fn run_server(self) -> Result<(), Box<dyn Error>> {
@@ -406,11 +425,24 @@ impl DisplayManager {
     /// sway is read without holding the state, so that GetCurrentState
     /// answers even while sway is slow to.
     ///
+    /// Also turn the laptop panel with the device, as GNOME does: whenever
+    /// its orientation is managed (see
+    /// [`DisplayServer::panel_orientation_managed`]), the rotation lock is
+    /// off, the panel is on and the sensor reports a defined orientation
+    /// that the panel doesn't show, the panel is turned to it. That happens
+    /// at once when the sensor or the lock changes, and otherwise on the
+    /// next look at the outputs, so the panel keeps the orientation through
+    /// a layout that kanshi applies for new monitors and through a reverted
+    /// change. Whether the orientation is managed is announced when it
+    /// changes.
+    ///
     /// Returns only on an error, such as the sway IPC connection breaking.
     pub async fn watch_changes(
         manager_obj: Arc<Mutex<DisplayManager>>,
         sway_connection: Arc<Mutex<Connection>>,
+        mut orientation: watch::Receiver<orientation::State>,
     ) -> Result<(), Box<dyn Error>> {
+        let mut managed = false;
         loop {
             let turn = CHANGE_TURN.lock().await;
             let outputs = sway_connection.lock().await.get_outputs().await?;
@@ -422,11 +454,23 @@ impl DisplayManager {
                 debug!("monitors info: {:#?}", manager_obj_lock.monitors);
                 debug!("logical monitors: {:#?}", manager_obj_lock.logical_monitors);
             }
+            let has_laptop_panel = manager_obj_lock.has_laptop_panel();
             drop(manager_obj_lock);
+            let state = *orientation.borrow_and_update();
+            let now_managed = state.has_accelerometer && has_laptop_panel;
+            let rotated =
+                now_managed && Self::orient_panel(&manager_obj, &sway_connection, &state).await;
             drop(turn);
             remember_modes(&display_info.0).await;
-            if changed {
+            if now_managed != managed {
+                managed = now_managed;
+                info!("The laptop panel's orientation is managed: {managed}");
+                Self::emit_panel_orientation_managed_changed(managed).await?;
+            }
+            if changed || rotated {
                 Self::emit_monitors_changed().await?;
+            }
+            if changed {
                 let kanshi_paths = get_kanshi_paths().await?;
                 if hold_profiles_for_other_monitors(
                     &kanshi_paths,
@@ -437,8 +481,71 @@ impl DisplayManager {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(700)) => {}
+                followed = orientation.changed() => {
+                    // Nobody follows the sensor any more: just poll.
+                    if followed.is_err() {
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether a laptop panel is connected, on or off.
+    pub fn has_laptop_panel(&self) -> bool {
+        self.monitors.iter().any(Monitor::is_builtin)
+    }
+
+    /// Turn the laptop panel to the transform `state` asks for (see
+    /// [`orientation::State::panel_transform`]), if the panel is on and shows
+    /// another one, and update the stored state. Only the panel's transform
+    /// changes: its mode, scale and position, and every other output, stay
+    /// as they are, and nothing is saved. Returns whether the panel turned.
+    ///
+    /// The caller holds [`CHANGE_TURN`]. sway is read, and told what to do,
+    /// without holding the state, so that GetCurrentState answers even
+    /// while sway is slow to.
+    pub async fn orient_panel(
+        manager: &Mutex<DisplayManager>,
+        sway_connection: &Mutex<Connection>,
+        state: &orientation::State,
+    ) -> bool {
+        let Some(transform) = state.panel_transform() else {
+            return false;
+        };
+        let outputs = match sway_connection.lock().await.get_outputs().await {
+            Ok(outputs) => outputs,
+            Err(e) => {
+                error!("Error getting output information from sway: {e}");
+                return false;
+            }
+        };
+        let Some(commands) = rotation_commands(&outputs, transform) else {
+            return false;
+        };
+        if orientation::lock_is_on(state.locked).await {
+            return false;
+        }
+        if let Err(e) = run_sway(sway_connection, &commands).await {
+            error!("Error turning the laptop panel: {e}");
+            return false;
+        }
+        info!(
+            "Turned the laptop panel to the sensor's orientation: {}",
+            commands.join("; ")
+        );
+        let outputs = sway_connection.lock().await.get_outputs().await;
+        let mut manager = manager.lock().await;
+        match outputs {
+            Ok(outputs) => {
+                let (monitors, logical_monitors) = manager.state_of(&outputs);
+                manager.update(monitors, logical_monitors);
+            }
+            Err(e) => error!("Error getting output information from sway: {e}"),
+        }
+        true
     }
 
     /// The kanshi profile that applies `config` to the connected monitors:
@@ -616,6 +723,28 @@ impl DisplayManager {
                 "org.gnome.Mutter.DisplayConfig",
                 "MonitorsChanged",
                 &(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Announce a new value of `PanelOrientationManaged`.
+    pub async fn emit_panel_orientation_managed_changed(managed: bool) -> zbus::Result<()> {
+        let connection = ZBUS_CONNECTION.lock().await;
+        if let Some(con) = &*connection {
+            let changed =
+                HashMap::from([("PanelOrientationManaged", zvariant::Value::from(managed))]);
+            con.emit_signal(
+                Option::<&str>::None,
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                &(
+                    "org.gnome.Mutter.DisplayConfig",
+                    changed,
+                    Vec::<&str>::new(),
+                ),
             )
             .await?;
         }
@@ -2367,6 +2496,14 @@ impl Confirmation {
             if let Err(e) = run_sway(&self.sway_connection, &self.previous).await {
                 error!("Error reverting the configuration: {e}");
             }
+            // The configuration from before may show the laptop panel in
+            // another orientation than the device is held now, as GNOME's
+            // revert takes care of.
+            let has_laptop_panel = self.manager.lock().await.has_laptop_panel();
+            if has_laptop_panel {
+                let state = *self.orientation.borrow();
+                DisplayManager::orient_panel(&self.manager, &self.sway_connection, &state).await;
+            }
             *self.primary.lock().await = self.previous_primary;
             let outputs = self.sway_connection.lock().await.get_outputs().await;
             let mut manager_obj = self.manager.lock().await;
@@ -2431,30 +2568,63 @@ fn restore_commands(outputs: &[Output]) -> Vec<String> {
             disable.push(format!("output \"{}\" disable", output.name));
             continue;
         }
-        let mut command = format!("output \"{}\" enable", output.name);
-        if let Some(mode) = &output.current_mode {
-            if mode.refresh > 0 {
-                command.push_str(&format!(
-                    " mode {}x{}@{}Hz",
-                    mode.width,
-                    mode.height,
-                    mode.refresh as f64 / 1000.0
-                ));
-            } else {
-                command.push_str(&format!(" mode {}x{}", mode.width, mode.height));
-            }
-        }
-        command.push_str(&format!(
-            " position {} {} scale {} transform {}",
-            output.rect.x,
-            output.rect.y,
-            output.scale.unwrap_or(1.0),
-            output.transform.as_deref().unwrap_or("normal")
+        enable.push(enable_command(
+            output,
+            output.transform.as_deref().unwrap_or("normal"),
         ));
-        enable.push(command);
     }
     enable.extend(disable);
     enable
+}
+
+/// The sway command that keeps the active `output` as it is, with its mode,
+/// position and scale as sway reports them, in the sway transform
+/// `transform`.
+fn enable_command(output: &Output, transform: &str) -> String {
+    let mut command = format!("output \"{}\" enable", output.name);
+    if let Some(mode) = &output.current_mode {
+        if mode.refresh > 0 {
+            command.push_str(&format!(
+                " mode {}x{}@{}Hz",
+                mode.width,
+                mode.height,
+                mode.refresh as f64 / 1000.0
+            ));
+        } else {
+            command.push_str(&format!(" mode {}x{}", mode.width, mode.height));
+        }
+    }
+    command.push_str(&format!(
+        " position {} {} scale {} transform {}",
+        output.rect.x,
+        output.rect.y,
+        output.scale.unwrap_or(1.0),
+        transform
+    ));
+    command
+}
+
+/// The sway commands that turn the laptop panel among `outputs` to
+/// `transform`, or None if there is no laptop panel, it is off, or it shows
+/// `transform` already. As in GNOME, nothing but the panel's transform
+/// changes: the panel keeps its mode, scale and top-left corner, and the
+/// other active outputs are kept where and as they are (sway would otherwise
+/// move the outputs it places itself when the panel's size changes). They
+/// come first, so that the panel turns last.
+fn rotation_commands(outputs: &[Output], transform: MonitorTransform) -> Option<Vec<String>> {
+    let panel = outputs
+        .iter()
+        .find(|output| monitor::is_laptop_panel(&output.name))?;
+    if !panel.active || MonitorTransform::from_sway(&panel.transform) == transform {
+        return None;
+    }
+    let mut commands: Vec<String> = outputs
+        .iter()
+        .filter(|output| output.active && output.name != panel.name)
+        .map(|output| enable_command(output, output.transform.as_deref().unwrap_or("normal")))
+        .collect();
+    commands.push(enable_command(panel, transform.to_sway()));
+    Some(commands)
 }
 
 /// Run `commands` in sway, in order, as one IPC request.
@@ -2583,9 +2753,65 @@ mod confirm_tests {
         assert_eq!(
             manager.sway_commands(&config),
             [
-                "output \"HEADLESS-1\" enable mode 1024x768@60Hz position 0 0 scale 1 transform 270",
+                "output \"HEADLESS-1\" enable mode 1024x768@60Hz position 0 0 scale 1 transform 90",
                 "output \"HEADLESS-2\" disable",
             ]
         );
+    }
+
+    /// A laptop panel at the right of an external monitor, and a second
+    /// external monitor that is off.
+    fn laptop_outputs(panel_active: bool, panel_transform: &str) -> Vec<Output> {
+        serde_json::from_value(serde_json::json!([
+            {"id": 3, "name": "DP-1", "make": "Acme", "model": "M1", "serial": "1",
+             "active": true, "dpms": true, "primary": false, "scale": 1.0, "transform": "normal",
+             "modes": [], "current_mode": {"width": 1280, "height": 720, "refresh": 0},
+             "rect": {"x": 0, "y": 0, "width": 1280, "height": 720}},
+            {"id": 4, "name": "eDP-1", "make": "BOE", "model": "P1", "serial": "2",
+             "active": panel_active, "dpms": panel_active, "primary": false, "scale": 1.5,
+             "transform": panel_transform, "modes": [],
+             "current_mode": {"width": 1920, "height": 1080, "refresh": 60000},
+             "rect": {"x": 1280, "y": 0, "width": 1280, "height": 720}},
+            {"id": 5, "name": "HDMI-A-1", "make": "Acme", "model": "M2", "serial": "3",
+             "active": false, "dpms": false, "primary": false,
+             "modes": [], "rect": {"x": 0, "y": 0, "width": 0, "height": 0}}
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn rotation_turns_only_the_laptop_panel() {
+        assert_eq!(
+            rotation_commands(&laptop_outputs(true, "normal"), MonitorTransform::Left).unwrap(),
+            [
+                "output \"DP-1\" enable mode 1280x720 position 0 0 scale 1 transform normal",
+                "output \"eDP-1\" enable mode 1920x1080@60Hz position 1280 0 scale 1.5 transform 270",
+            ]
+        );
+        assert_eq!(
+            rotation_commands(&laptop_outputs(true, "270"), MonitorTransform::Right)
+                .unwrap()
+                .last()
+                .unwrap(),
+            "output \"eDP-1\" enable mode 1920x1080@60Hz position 1280 0 scale 1.5 transform 90"
+        );
+    }
+
+    #[test]
+    fn no_rotation_when_unneeded_or_impossible() {
+        // Already turned that way.
+        assert_eq!(
+            rotation_commands(&laptop_outputs(true, "180"), MonitorTransform::Down),
+            None
+        );
+        // A panel that is off is left off.
+        assert_eq!(
+            rotation_commands(&laptop_outputs(false, "normal"), MonitorTransform::Left),
+            None
+        );
+        // No laptop panel.
+        let mut outputs = laptop_outputs(true, "normal");
+        outputs.retain(|output| output.name != "eDP-1");
+        assert_eq!(rotation_commands(&outputs, MonitorTransform::Left), None);
     }
 }

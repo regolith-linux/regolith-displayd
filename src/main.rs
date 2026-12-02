@@ -1,5 +1,5 @@
 use log::error;
-use regolith_displayd::{confirm, night_light, DisplayManager, DisplayServer};
+use regolith_displayd::{confirm, night_light, orientation, DisplayManager, DisplayServer};
 use std::{error::Error, sync::Arc};
 use swayipc_async::Connection as SwayConection;
 use tokio::sync::Mutex;
@@ -25,8 +25,15 @@ async fn daemon() -> Result<(), Box<dyn Error>> {
         "Unable to connect to sway ipc interface. Make sure sway is running and SWAYSOCK is set",
     );
     let sway_connection_ref = Arc::new(Mutex::new(sway_connection));
-    let server =
-        DisplayServer::new(Arc::clone(&manager_ref), Arc::clone(&sway_connection_ref)).await;
+    // Follow the accelerometer and the rotation lock, to turn the laptop
+    // panel with the device as GNOME does.
+    let orientation = orientation::spawn();
+    let server = DisplayServer::new(
+        Arc::clone(&manager_ref),
+        Arc::clone(&sway_connection_ref),
+        orientation.clone(),
+    )
+    .await;
     server.run_server().await.unwrap();
 
     // Apply the color plugin's Night Light temperature, as Mutter does.
@@ -35,7 +42,9 @@ async fn daemon() -> Result<(), Box<dyn Error>> {
     // Following sway's outputs only stops on an error, typically because
     // sway has gone away. Exit then, instead of serving outdated monitors:
     // the service restarts the daemon, which connects to sway again.
-    if let Err(e) = DisplayManager::watch_changes(manager_ref, sway_connection_ref).await {
+    if let Err(e) =
+        DisplayManager::watch_changes(manager_ref, sway_connection_ref, orientation).await
+    {
         error!("Stopped following sway's outputs: {e}");
     }
     std::process::exit(1);

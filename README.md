@@ -28,6 +28,12 @@ Run the daemon with the command specified above. You can then use `gnome-control
 * Night Light (needs gnome-settings-daemon's color plugin running in the session and a compositor with `wlr-gamma-control`, such as sway)
 * Color profiles (needs colord, and a compositor with per-output color profiles, such as sway 1.11)
 * Automatic rotation of the laptop panel (needs iio-sensor-proxy for the accelerometer; the rotation lock is `orientation-lock` in `org.gnome.settings-daemon.peripherals.touchscreen`)
+* Layouts shared with the X11 session (see below)
+
+# Layouts shared with the X11 session
+GNOME, and GNOME Flashback in Regolith's X11 session, keep the layout of each set of monitors in `monitors.xml`: the user's in `$XDG_CONFIG_HOME` (`~/.config`), and system-wide defaults in each of `$XDG_CONFIG_DIRS` (`/etc/xdg`). Monitors are identified as GNOME identifies them, by connector and by the vendor, product and serial in their EDID.
+
+* When no layout saved in this session (a kanshi profile) fits the connected monitors, the daemon applies the one `monitors.xml` has for them, at start-up and whenever monitors are plugged in or unplugged: positions, modes, scales, rotations, disabled monitors and the primary. GNOME's physical layouts, where positions count physical pixels, are converted to sway's logical ones. The user's file comes first, unless a `<policy>` in the files orders the stores otherwise.
 
 # Monitor number labels
 While its window is active, the Displays panel asks the shell to show each monitor's number on that monitor (`ShowMonitorLabels` and `HideMonitorLabels` of `org.gnome.Shell`). In the sway session `regolith-powerd` owns `org.gnome.Shell` and passes these calls on to this daemon, which draws the labels. The daemon serves the same two methods, with the same arguments, on its own bus name `org.gnome.Mutter.DisplayConfig` at `/org/regolith/displayd/MonitorLabels`, interface `org.regolith.displayd.MonitorLabels`. This interface is internal to Regolith and may change together with `regolith-powerd`.

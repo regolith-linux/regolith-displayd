@@ -605,6 +605,20 @@ impl MonitorApply {
         (self.x_pos, self.y_pos)
     }
 
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn transform(&self) -> u32 {
+        self.transform
+    }
+
+    /// The mode this logical monitor asks for, among those of its monitor.
+    pub fn mode<'a>(&self, monitors: &'a [Monitor]) -> Option<&'a Modes> {
+        self.search_monitor(monitors)?
+            .search_modes(&self.monitors[0].1)
+    }
+
     /// The size of this logical monitor in the layout, in logical pixels: the
     /// mode, turned for a 90 or 270 degree transform, divided by the scale.
     /// Call it once [`MonitorApply::verify`] has accepted the monitor.

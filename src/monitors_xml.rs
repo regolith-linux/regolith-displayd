@@ -4,8 +4,9 @@
 //! GNOME (and gnome-flashback in Regolith's X11 session) keeps the layout of
 //! each set of monitors in `$XDG_CONFIG_HOME/monitors.xml`, with system-wide
 //! defaults in `monitors.xml` under each of `$XDG_CONFIG_DIRS`. This module
-//! reads those files to find the configuration of the connected monitors
-//! and turns it into sway commands.
+//! reads those files to find the configuration of the connected monitors,
+//! turns it into sway commands, and records the layouts kept in this session
+//! in the user's file, so that the X11 session shows them too.
 //!
 //! The rules (precedence, validity and the conversion of physical layouts to
 //! sway's logical one) are this daemon's own; they follow GNOME's file format
@@ -13,13 +14,13 @@
 
 use crate::edid;
 use crate::modes::supported_scales;
-use crate::monitor::{Monitor, MonitorTransform};
+use crate::monitor::{Monitor, MonitorApply, MonitorTransform};
 use log::{info, warn};
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// A monitor as GNOME identifies it: connector, vendor, product and serial.
@@ -102,9 +103,12 @@ impl Element {
     }
 }
 
-/// A well-formed file: its root element.
+/// A well-formed file: its text, its root element, and where the root's end
+/// tag starts (None for an empty root element).
 struct Document {
+    source: String,
     root: Element,
+    root_end: Option<usize>,
 }
 
 fn open_element(start: &BytesStart, at: usize) -> Result<Element, String> {
@@ -136,6 +140,7 @@ fn parse_document(source: &str) -> Result<Document, String> {
     let mut reader = Reader::from_str(source);
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
+    let mut root_end = None;
     let outside = |what: &str| Err(format!("{what} outside the root element"));
     loop {
         let start = reader.buffer_position() as usize;
@@ -166,7 +171,10 @@ fn parse_document(source: &str) -> Result<Document, String> {
                 element.span.1 = end;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(element),
-                    None => root = Some(element),
+                    None => {
+                        root = Some(element);
+                        root_end = Some(start);
+                    }
                 }
                 continue;
             }
@@ -195,7 +203,11 @@ fn parse_document(source: &str) -> Result<Document, String> {
         return Err(String::from("unclosed element at the end of the file"));
     }
     let root = root.ok_or("no root element")?;
-    Ok(Document { root })
+    Ok(Document {
+        source: source.to_string(),
+        root,
+        root_end,
+    })
 }
 
 /// Why a file is not used, unless it is simply missing.
@@ -346,6 +358,19 @@ fn sway_transform(rotation: &str, flipped: bool) -> Option<String> {
         (true, true) => String::from("flipped"),
         (true, false) => format!("flipped-{turn}"),
     })
+}
+
+/// GNOME's rotation, and whether it is flipped, for sway's transform `sway`.
+fn gnome_transform(sway: &str) -> (&'static str, bool) {
+    let (flipped, turn) = match sway.strip_prefix("flipped") {
+        Some(turn) => (true, turn.strip_prefix('-').unwrap_or(turn)),
+        None => (false, if sway == "normal" { "" } else { sway }),
+    };
+    let rotation = ROTATIONS
+        .iter()
+        .find(|(_, t)| *t == turn)
+        .map_or("normal", |(name, _)| *name);
+    (rotation, flipped)
 }
 
 /// The transform of a logical monitor, numbered as [`MonitorTransform`]:
@@ -924,6 +949,15 @@ impl Files {
         }
         order
     }
+
+    /// Whether a kept layout may be written to the user's file: not when a
+    /// stores policy leaves the user's store out.
+    fn user_writable(&self) -> bool {
+        match &self.stores {
+            None => true,
+            Some(stores) => stores.contains(&Store::User),
+        }
+    }
 }
 
 /// The configuration to apply to the `connected` monitors, if any: the last
@@ -961,6 +995,377 @@ pub fn find_configuration(connected: &[Connected]) -> Option<Plan> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Recording kept layouts for the X11 session
+
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn write_spec(out: &mut String, indent: &str, spec: &MonitorSpec) {
+    out.push_str(&format!("{indent}<monitorspec>\n"));
+    for (name, value) in [
+        ("connector", &spec.0),
+        ("vendor", &spec.1),
+        ("product", &spec.2),
+        ("serial", &spec.3),
+    ] {
+        out.push_str(&format!("{indent}  <{name}>{}</{name}>\n", escape(value)));
+    }
+    out.push_str(&format!("{indent}</monitorspec>\n"));
+}
+
+/// What GNOME records about a monitor besides its layout and mode, kept from
+/// the configurations a kept layout replaces: `<underscanning>`,
+/// `<rgbrange>`, `<colormode>` and `<maxbpc>` of the `<monitor>`, and
+/// `<presentation>` of its `<logicalmonitor>`. None where nothing is carried.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Carried {
+    underscanning: Option<bool>,
+    rgbrange: Option<&'static str>,
+    colormode: Option<&'static str>,
+    maxbpc: Option<u32>,
+    presentation: Option<bool>,
+}
+
+fn parse_yes_no(text: &str) -> Option<bool> {
+    match text.trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_one_of(text: &str, values: &[&'static str]) -> Option<&'static str> {
+    values.iter().copied().find(|value| *value == text.trim())
+}
+
+fn parse_maxbpc(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+impl Carried {
+    /// Take each element `element` holds, overriding what an earlier one
+    /// gave; a value that doesn't parse leaves nothing to carry.
+    fn take_from_monitor(&mut self, monitor: &Element) {
+        if let Some(e) = monitor.child("underscanning") {
+            self.underscanning = parse_yes_no(&e.text);
+        }
+        if let Some(e) = monitor.child("rgbrange") {
+            self.rgbrange = parse_one_of(&e.text, &["auto", "full", "limited"]);
+        }
+        if let Some(e) = monitor.child("colormode") {
+            self.colormode = parse_one_of(&e.text, &["default", "bt2100"]);
+        }
+        if let Some(e) = monitor.child("maxbpc") {
+            self.maxbpc = parse_maxbpc(&e.text);
+        }
+    }
+
+    fn take_from_logical(&mut self, logical: &Element) {
+        if let Some(e) = logical.child("presentation") {
+            self.presentation = parse_yes_no(&e.text);
+        }
+    }
+
+    /// What the `replaced` configurations, in file order, carry for the
+    /// monitor `spec`: each element from the last one that has it.
+    fn of(spec: &MonitorSpec, replaced: &[&Element]) -> Carried {
+        let mut carried = Carried::default();
+        for configuration in replaced {
+            for logical in configuration.children_named("logicalmonitor") {
+                for monitor in logical.children_named("monitor") {
+                    let same = monitor
+                        .child("monitorspec")
+                        .and_then(|s| parse_spec(s).ok())
+                        .is_some_and(|s| &s == spec);
+                    if same {
+                        carried.take_from_logical(logical);
+                        carried.take_from_monitor(monitor);
+                    }
+                }
+            }
+        }
+        carried
+    }
+}
+
+/// The configurations of `document` for exactly the monitors `key`, in file
+/// order: those a kept layout for them replaces.
+fn replaced_configurations<'a>(document: &'a Document, key: &[MonitorSpec]) -> Vec<&'a Element> {
+    document
+        .root
+        .children_named("configuration")
+        .filter(|element| key_of_configuration(element).as_deref() == Some(key))
+        .collect()
+}
+
+/// The monitors a kept layout is for: the enabled ones with their monitor
+/// and mode, the specs of the disabled ones, and all of them sorted (the
+/// configuration key).
+#[allow(clippy::type_complexity)]
+fn recorded_monitors<'a>(
+    layout: &'a [MonitorApply],
+    monitors: &'a [Monitor],
+) -> Option<(
+    Vec<(
+        &'a MonitorApply,
+        &'a Monitor,
+        &'a crate::modes::Modes,
+        MonitorSpec,
+    )>,
+    Vec<MonitorSpec>,
+    Vec<MonitorSpec>,
+)> {
+    let mut enabled = Vec::new();
+    for logical in layout {
+        let monitor = logical.search_monitor(monitors)?;
+        let mode = logical.mode(monitors)?;
+        enabled.push((logical, monitor, mode, spec_of(monitor)));
+    }
+    let disabled: Vec<MonitorSpec> = monitors
+        .iter()
+        .filter(|monitor| {
+            !enabled
+                .iter()
+                .any(|(_, m, _, _)| m.connector() == monitor.connector())
+        })
+        .map(spec_of)
+        .collect();
+    let mut key: Vec<MonitorSpec> = enabled.iter().map(|(_, _, _, spec)| spec.clone()).collect();
+    key.extend(disabled.iter().cloned());
+    key.sort();
+    key.dedup();
+    Some((enabled, disabled, key))
+}
+
+/// The `<configuration>` that records a kept layout, in physical layout mode
+/// at the whole-number scale `scale`, indented for a child of `<monitors>`,
+/// with what the `replaced` configurations carry for each monitor.
+fn recorded_configuration(
+    enabled: &[(&MonitorApply, &Monitor, &crate::modes::Modes, MonitorSpec)],
+    disabled: &[MonitorSpec],
+    scale: i32,
+    replaced: &[&Element],
+) -> String {
+    let mut out = String::from("  <configuration>\n    <layoutmode>physical</layoutmode>\n");
+    for (logical, _, mode, spec) in enabled {
+        let carried = Carried::of(spec, replaced);
+        let (x, y) = logical.position();
+        out.push_str("    <logicalmonitor>\n");
+        out.push_str(&format!("      <x>{}</x>\n", x * scale));
+        out.push_str(&format!("      <y>{}</y>\n", y * scale));
+        out.push_str(&format!("      <scale>{scale}</scale>\n"));
+        if logical.is_primary() {
+            out.push_str("      <primary>yes</primary>\n");
+        }
+        if let Some(presentation) = carried.presentation {
+            let value = if presentation { "yes" } else { "no" };
+            out.push_str(&format!("      <presentation>{value}</presentation>\n"));
+        }
+        // The picture sway shows, as GNOME names it.
+        let sway = MonitorTransform::from_u32(logical.transform())
+            .unwrap_or(MonitorTransform::Normal)
+            .to_sway();
+        if sway != "normal" {
+            let (rotation, flipped) = gnome_transform(sway);
+            let flipped = if flipped { "yes" } else { "no" };
+            out.push_str(&format!(
+                "      <transform>\n        <rotation>{rotation}</rotation>\n        <flipped>{flipped}</flipped>\n      </transform>\n"
+            ));
+        }
+        out.push_str("      <monitor>\n");
+        write_spec(&mut out, "        ", spec);
+        out.push_str(&format!(
+            "        <mode>\n          <width>{}</width>\n          <height>{}</height>\n          <rate>{:.3}</rate>\n        </mode>\n",
+            mode.width(),
+            mode.height(),
+            mode.refresh_rate()
+        ));
+        // In the order GNOME writes them.
+        if let Some(underscanning) = carried.underscanning {
+            let value = if underscanning { "yes" } else { "no" };
+            out.push_str(&format!("        <underscanning>{value}</underscanning>\n"));
+        }
+        if let Some(rgbrange) = carried.rgbrange {
+            out.push_str(&format!("        <rgbrange>{rgbrange}</rgbrange>\n"));
+        }
+        if let Some(colormode) = carried.colormode {
+            out.push_str(&format!("        <colormode>{colormode}</colormode>\n"));
+        }
+        if let Some(maxbpc) = carried.maxbpc {
+            out.push_str(&format!("        <maxbpc>{maxbpc}</maxbpc>\n"));
+        }
+        out.push_str("      </monitor>\n    </logicalmonitor>\n");
+    }
+    if !disabled.is_empty() {
+        out.push_str("    <disabled>\n");
+        for spec in disabled {
+            write_spec(&mut out, "      ", spec);
+        }
+        out.push_str("    </disabled>\n");
+    }
+    out.push_str("  </configuration>\n");
+    out
+}
+
+/// `document` with every configuration for `key` removed and `configuration`
+/// added at the end; everything else is kept as it is.
+fn merge(document: &Document, key: &[MonitorSpec], configuration: &str) -> String {
+    let source = &document.source;
+    let bytes = source.as_bytes();
+    let mut removed: Vec<(usize, usize)> = configurations(document)
+        .into_iter()
+        .filter(|c| c.key.as_deref() == Some(key))
+        .map(|c| {
+            // Also drop the indentation and the line break before it.
+            let mut start = c.span.0;
+            while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+                start -= 1;
+            }
+            if start > 0 && bytes[start - 1] == b'\n' {
+                start -= 1;
+            }
+            (start, c.span.1)
+        })
+        .collect();
+    removed.sort();
+    let (insert_at, insertion, replace_root) = match document.root_end {
+        Some(end) => {
+            let mut at = end;
+            while at > 0 && matches!(bytes[at - 1], b' ' | b'\t') {
+                at -= 1;
+            }
+            if at == 0 || bytes[at - 1] == b'\n' {
+                (at, configuration.to_string(), None)
+            } else {
+                (end, format!("\n{configuration}"), None)
+            }
+        }
+        None => {
+            let span = document.root.span;
+            (
+                span.0,
+                format!("<monitors version=\"2\">\n{configuration}</monitors>"),
+                Some(span.1),
+            )
+        }
+    };
+    let mut out = String::with_capacity(source.len() + insertion.len());
+    let mut at = 0;
+    for (start, end) in removed {
+        if start < at {
+            continue;
+        }
+        out.push_str(&source[at..start]);
+        at = end;
+    }
+    if insert_at >= at {
+        out.push_str(&source[at..insert_at]);
+        out.push_str(&insertion);
+        at = replace_root.unwrap_or(insert_at);
+    }
+    out.push_str(&source[at..]);
+    out
+}
+
+/// Replace `path` with `contents` atomically: write a new file next to it,
+/// then rename it over the old one.
+fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temporary);
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Record a kept layout in the user's monitors.xml for the X11 session, which
+/// supports one whole-number scale for every monitor: only when every
+/// enabled output has the same whole-number scale. The configuration replaces
+/// those for the same monitors, carrying over what they recorded about each
+/// monitor besides its layout; the rest of the file is kept. A file that
+/// exists but can't be read as a version 2 monitors.xml is left alone, and
+/// so is the file when a stores policy leaves the user's store out.
+pub fn record_kept_layout(layout: &[MonitorApply], monitors: &[Monitor]) {
+    let Some(first) = layout.first().map(MonitorApply::scale) else {
+        return;
+    };
+    if layout
+        .iter()
+        .any(|l| (l.scale() - first).abs() > SCALE_EPSILON)
+        || (first - first.round()).abs() > SCALE_EPSILON
+        || first.round() < 1.0
+    {
+        info!(
+            "Not recording the layout in {FILE_NAME}: the X11 session needs one whole-number scale"
+        );
+        return;
+    }
+    let files = Files::read();
+    let Some((path, document)) = &files.user else {
+        warn!("Not recording the layout in {FILE_NAME}: no home directory");
+        return;
+    };
+    if !files.user_writable() {
+        info!(
+            "Not recording the layout in {}: the stores policy leaves the user's store out",
+            path.display()
+        );
+        return;
+    }
+    let Some((enabled, disabled, key)) = recorded_monitors(layout, monitors) else {
+        warn!("Not recording the layout in {FILE_NAME}: a monitor or mode is unknown");
+        return;
+    };
+    let scale = first.round() as i32;
+    let contents = match document {
+        Ok(document) => {
+            let replaced = replaced_configurations(document, &key);
+            let configuration = recorded_configuration(&enabled, &disabled, scale, &replaced);
+            merge(document, &key, &configuration)
+        }
+        Err(Unusable::Missing) => {
+            let configuration = recorded_configuration(&enabled, &disabled, scale, &[]);
+            format!("<monitors version=\"2\">\n{configuration}</monitors>\n")
+        }
+        Err(Unusable::Invalid(why)) => {
+            warn!("Not recording the layout in {}: {why}", path.display());
+            return;
+        }
+    };
+    match replace_file(path, &contents) {
+        Ok(()) => info!("Recorded the layout in {}", path.display()),
+        Err(e) => warn!("Cannot record the layout in {}: {e}", path.display()),
+    }
 }
 
 #[cfg(test)]
@@ -1093,6 +1498,19 @@ mod tests {
     }
 
     #[test]
+    fn recorded_rotations_read_back_the_same() {
+        for transform in 0..8u32 {
+            let sway = MonitorTransform::from_u32(transform).unwrap().to_sway();
+            let (rotation, flipped) = gnome_transform(sway);
+            assert_eq!(sway_transform(rotation, flipped).as_deref(), Some(sway));
+        }
+        assert_eq!(gnome_transform("90"), ("right", false));
+        assert_eq!(gnome_transform("flipped-270"), ("left", true));
+        assert_eq!(gnome_transform("flipped"), ("normal", true));
+        assert_eq!(sway_transform("sideways", false), None);
+    }
+
+    #[test]
     fn configurations_parse_with_unknown_elements_ignored() {
         let source = format!(
             "<?xml version=\"1.0\"?>\n<!-- comment -->\n<monitors version=\"2\">\n\
@@ -1216,6 +1634,7 @@ mod tests {
                 "/sys1/monitors.xml"
             ]
         );
+        assert!(f.user_writable());
         // System first.
         let f = files(&[plain, &system_first], Some(plain));
         assert_eq!(
@@ -1226,11 +1645,14 @@ mod tests {
                 "/home/monitors.xml"
             ]
         );
+        assert!(f.user_writable());
         // Only one store: the other is not searched.
         let f = files(&[&policy("<store>user</store>")], Some(plain));
         assert_eq!(order(&f), ["/home/monitors.xml"]);
+        assert!(f.user_writable());
         let f = files(&[&policy("<store>system</store>")], Some(plain));
         assert_eq!(order(&f), ["/sys0/monitors.xml"]);
+        assert!(!f.user_writable());
         // The first policy met counts: the system files before the user's.
         let f = files(&[&user_first, &system_first], Some(&system_first));
         assert_eq!(
@@ -1265,6 +1687,72 @@ mod tests {
         );
     }
 
+    fn monitor_with(spec: &str, inner: &str) -> String {
+        format!(
+            "<monitor>{spec}<mode><width>800</width><height>600</height><rate>60</rate></mode>{inner}</monitor>"
+        )
+    }
+
+    #[test]
+    fn replaced_configurations_carry_their_monitor_settings() {
+        const SPEC_B: &str = "<monitorspec><connector>DP-2</connector><vendor>DEL</vendor>\
+            <product>DELL U2415</product><serial>7MT0167G1V0L</serial></monitorspec>";
+        let first = format!(
+            "<configuration><logicalmonitor><x>0</x><y>0</y><presentation>yes</presentation>{}\
+             </logicalmonitor><logicalmonitor><x>800</x><y>0</y>{}</logicalmonitor></configuration>",
+            monitor_with(SPEC_A, "<maxbpc>8</maxbpc><underscanning>yes</underscanning><rgbrange>full</rgbrange>"),
+            monitor_with(SPEC_B, "<colormode>bt2100</colormode>")
+        );
+        let second = format!(
+            "<configuration><logicalmonitor><x>0</x><y>0</y>{}</logicalmonitor>\
+             <logicalmonitor><x>800</x><y>0</y>{}</logicalmonitor></configuration>",
+            monitor_with(SPEC_A, "<maxbpc> 10 </maxbpc><rgbrange>wide</rgbrange>"),
+            monitor_with(SPEC_B, "")
+        );
+        let source = format!("<monitors version=\"2\">{first}{second}</monitors>");
+        let document = parse_document(&source).unwrap();
+        let spec_b: MonitorSpec = (
+            "DP-2".into(),
+            "DEL".into(),
+            "DELL U2415".into(),
+            "7MT0167G1V0L".into(),
+        );
+        let mut key = vec![spec_a(), spec_b.clone()];
+        key.sort();
+        let replaced = replaced_configurations(&document, &key);
+        assert_eq!(replaced.len(), 2);
+        // The last configuration with each element gives it; a value that
+        // doesn't parse is dropped, not taken from an earlier one.
+        assert_eq!(
+            Carried::of(&spec_a(), &replaced),
+            Carried {
+                underscanning: Some(true),
+                rgbrange: None,
+                colormode: None,
+                maxbpc: Some(10),
+                presentation: Some(true),
+            }
+        );
+        // Matched by the whole identity: the same panel on DP-2 gets its own.
+        assert_eq!(
+            Carried::of(&spec_b, &replaced),
+            Carried {
+                colormode: Some("bt2100"),
+                ..Carried::default()
+            }
+        );
+        let other: MonitorSpec = (
+            "DP-3".into(),
+            "DEL".into(),
+            "DELL U2415".into(),
+            "7MT0167G1V0L".into(),
+        );
+        assert_eq!(Carried::of(&other, &replaced), Carried::default());
+        for bad in ["-1", "8.5", "eight", "", "+8"] {
+            assert_eq!(parse_maxbpc(bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn values_resolve_entities_and_cdata() {
         let source = "\u{feff}<?xml version=\"1.0\"?><!-- c --><monitors version=\"2\">\
@@ -1283,6 +1771,34 @@ mod tests {
                 "A & B <> \"'".into(),
                 "1".into()
             )])
+        );
+    }
+
+    #[test]
+    fn merging_keeps_other_configurations_as_written() {
+        let other = "<configuration><!-- kept --><logicalmonitor><x>0</x><y>0</y>\
+            <monitor><monitorspec><connector>DP-9</connector><vendor>X</vendor>\
+            <product>Y</product><serial>Z</serial></monitorspec></monitor>\
+            </logicalmonitor></configuration>";
+        let old = format!(
+            "<configuration><logicalmonitor><x>0</x><y>0</y><monitor>{SPEC_A}\
+             </monitor></logicalmonitor></configuration>"
+        );
+        let source = format!("<monitors version=\"2\">\n  {other}\n  {old}\n</monitors>\n");
+        let document = parse_document(&source).unwrap();
+        let merged = merge(
+            &document,
+            &[spec_a()],
+            "  <configuration>new</configuration>\n",
+        );
+        assert_eq!(
+            merged,
+            format!("<monitors version=\"2\">\n  {other}\n  <configuration>new</configuration>\n</monitors>\n")
+        );
+        let empty = parse_document("<monitors version=\"2\"/>\n").unwrap();
+        assert_eq!(
+            merge(&empty, &[spec_a()], "  <configuration/>\n"),
+            "<monitors version=\"2\">\n  <configuration/>\n</monitors>\n"
         );
     }
 }

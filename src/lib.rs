@@ -85,6 +85,10 @@ struct Confirmation {
     previous_primary: Option<PrimaryChoice>,
     profile_name: String,
     profile_buf: Vec<u8>,
+    /// The configuration applied, and the monitors it was applied to, to
+    /// record in monitors.xml if it is kept.
+    layout: Vec<MonitorApply>,
+    monitors: Vec<Monitor>,
 }
 
 /// Stores configrations, interacts with sway IPC and monitors hardware changes
@@ -303,6 +307,8 @@ impl DisplayServer {
                 previous_primary,
                 profile_name,
                 profile_buf,
+                layout: mutter_logical_monitors.clone(),
+                monitors: after.monitors.clone(),
             };
             tokio::spawn(confirmation.run(cancel_rx, ready_tx));
             ready = Some(ready_rx);
@@ -2480,6 +2486,8 @@ impl Confirmation {
             if let Err(e) = save_profile(&state, &self.profile_name, &self.profile_buf).await {
                 error!("Error saving the kept configuration: {e}");
             }
+            // The X11 session reads GNOME's monitors.xml.
+            monitors_xml::record_kept_layout(&self.layout, &self.monitors);
         } else {
             info!("Configuration not kept: reverting");
             if let Err(e) = run_sway(&self.sway_connection, &self.previous).await {

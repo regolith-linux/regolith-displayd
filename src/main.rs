@@ -1,5 +1,5 @@
 use log::error;
-use regolith_displayd::{confirm, night_light, DisplayManager, DisplayServer};
+use regolith_displayd::{confirm, night_light, xwayland, DisplayManager, DisplayServer};
 use std::{error::Error, sync::Arc};
 use swayipc_async::Connection as SwayConection;
 use tokio::sync::Mutex;
@@ -27,10 +27,14 @@ async fn daemon() -> Result<(), Box<dyn Error>> {
     let sway_connection_ref = Arc::new(Mutex::new(sway_connection));
     let server =
         DisplayServer::new(Arc::clone(&manager_ref), Arc::clone(&sway_connection_ref)).await;
+    let primary_source = server.primary_source();
     server.run_server().await.unwrap();
 
     // Apply the color plugin's Night Light temperature, as Mutter does.
     night_light::spawn();
+
+    // Give X programs the primary monitor too, as GNOME does.
+    xwayland::spawn(primary_source);
 
     // Following sway's outputs only stops on an error, typically because
     // sway has gone away. Exit then, instead of serving outdated monitors:

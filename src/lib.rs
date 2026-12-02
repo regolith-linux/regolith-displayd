@@ -964,13 +964,38 @@ fn verify_layout(config: &[MonitorApply], monitors: &[Monitor]) -> zbus::fdo::Re
             (x, y, x.saturating_add(w), y.saturating_add(h))
         })
         .collect();
+    let primaries = config.iter().filter(|logical| logical.is_primary()).count();
+    check_layout(&rects, primaries).or_else(invalid)
+}
+
+/// The layout rules of [`verify_layout`] for logical monitors at `rects`
+/// (left, top, right, bottom), `primaries` of which are primary.
+pub(crate) fn check_layout(
+    rects: &[(i32, i32, i32, i32)],
+    primaries: usize,
+) -> Result<(), &'static str> {
+    check_layout_shape(rects)?;
+    match primaries {
+        0 => Err("Config is missing primary logical"),
+        1 => Ok(()),
+        _ => Err("Config contains multiple primary logical monitors"),
+    }
+}
+
+/// The layout rules of [`verify_layout`] that don't involve the primary: no
+/// negative position, no overlap, connected through shared edges, starting
+/// at (0, 0).
+pub(crate) fn check_layout_shape(rects: &[(i32, i32, i32, i32)]) -> Result<(), &'static str> {
+    if rects.is_empty() {
+        return Err("Monitors config incomplete");
+    }
     if rects.iter().any(|r| r.0 < 0 || r.1 < 0) {
-        return invalid("Invalid logical monitor position");
+        return Err("Invalid logical monitor position");
     }
     for (i, a) in rects.iter().enumerate() {
         for b in &rects[i + 1..] {
             if a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3 {
-                return invalid("Logical monitors overlap");
+                return Err("Logical monitors overlap");
             }
         }
     }
@@ -992,16 +1017,12 @@ fn verify_layout(config: &[MonitorApply], monitors: &[Monitor]) -> zbus::fdo::Re
         }
     }
     if reached.iter().any(|r| !r) {
-        return invalid("Logical monitors not adjacent");
+        return Err("Logical monitors not adjacent");
     }
     if rects.iter().map(|r| r.0).min() != Some(0) || rects.iter().map(|r| r.1).min() != Some(0) {
-        return invalid("Logical monitors positions are offset");
+        return Err("Logical monitors positions are offset");
     }
-    match config.iter().filter(|logical| logical.is_primary()).count() {
-        0 => invalid("Config is missing primary logical"),
-        1 => Ok(()),
-        _ => invalid("Config contains multiple primary logical monitors"),
-    }
+    Ok(())
 }
 
 /// The connectors a profile names, with the description of the monitor it was

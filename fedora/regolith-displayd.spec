@@ -23,7 +23,7 @@ BuildRequires:  dbus-daemon
 Requires:       dejavu-sans-fonts
 Requires:       kanshi
 Requires:       procps-ng
-Recommends:     gnome-control-center
+Suggests:       gnome-control-center
 
 %description
 gnome-control-center display panel and sway
@@ -52,5 +52,5 @@ by providing relevant dbus bindings
 %files -f regolith-displayd.files
 
 %changelog
-* Fri Nov 20 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
+* Fri Dec 04 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)

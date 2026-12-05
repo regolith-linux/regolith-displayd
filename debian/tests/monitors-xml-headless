@@ -1,0 +1,229 @@
+#!/bin/bash
+# GNOME's monitors.xml on a headless sway with a real kanshi. With no saved
+# profile for the connected outputs, regolith-displayd must apply the
+# configuration monitors.xml has for them, as the X11 session does: at
+# start-up (a physical layout at scale 2, a rotated output, a disabled
+# output and the primary) and when an output is plugged in. A persistent
+# Apply kept with Enter must be recorded in monitors.xml for the X11
+# session: it replaces the configuration for those outputs, says how sway
+# shows them (position in physical pixels, scale, rotation, the disabled
+# output, the primary) and leaves the rest of the file as it was.
+set -euo pipefail
+
+work=$(mktemp -d)
+export HOME="$work/home" XDG_RUNTIME_DIR="$work/run"
+mkdir -p "$HOME/.config"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=3
+unset WAYLAND_DISPLAY SWAYSOCK DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_CONFIG_HOME
+export XDG_CONFIG_DIRS="$work/xdg"
+xml="$HOME/.config/monitors.xml"
+pids=()
+
+cleanup() {
+    if [ -n "${displayd:-}" ]; then
+        pkill -P "$displayd" -x kanshi 2>/dev/null || true
+    fi
+    kill "${pids[@]}" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $*"
+    for log in "$work"/*.log; do
+        echo "--- $log"
+        tail -n 40 "$log"
+    done
+    [ -f "$xml" ] && { echo "--- $xml"; cat "$xml"; }
+    exit 1
+}
+
+# retry <tries, 0.5 s apart> <command...>
+retry() {
+    local tries=$1
+    shift
+    for _ in $(seq "$tries"); do
+        if "$@"; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# outputs: one line per output, "name on x,y scale transform WxH" or "name off".
+outputs() {
+    swaymsg -t get_outputs | python3 -c '
+import json, sys
+for o in sorted(json.load(sys.stdin), key=lambda o: o["name"]):
+    if not o["active"]:
+        print(o["name"], "off")
+        continue
+    mode = o["current_mode"]
+    print(o["name"], "on", "%d,%d" % (o["rect"]["x"], o["rect"]["y"]), o["scale"], o["transform"],
+          "%dx%d" % (mode["width"], mode["height"]))'
+}
+
+outputs_are() {
+    [ "$(outputs)" = "$1" ]
+}
+
+# spec <output>: the <monitorspec> that names it, as GetCurrentState does.
+spec() {
+    swaymsg -t get_outputs | python3 -c '
+import json, sys
+from xml.sax.saxutils import escape
+o = next(o for o in json.load(sys.stdin) if o["name"] == sys.argv[1])
+print("<monitorspec><connector>%s</connector><vendor>%s</vendor><product>%s</product>"
+      "<serial>%s</serial></monitorspec>" % tuple(escape(o[k]) for k in ("name", "make", "model", "serial")))' "$1"
+}
+
+# logical <x> <y> <scale> <primary> <transform xml> <output> <WxH>
+logical() {
+    local w=${7%x*} h=${7#*x}
+    printf '<logicalmonitor><x>%s</x><y>%s</y><scale>%s</scale><primary>%s</primary>%s<monitor>%s<mode><width>%s</width><height>%s</height><rate>60.000</rate></mode></monitor></logicalmonitor>' \
+        "$1" "$2" "$3" "$4" "$5" "$(spec "$6")" "$w" "$h"
+}
+
+dc() {
+    gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+        --object-path /org/gnome/Mutter/DisplayConfig \
+        --method "org.gnome.Mutter.DisplayConfig.$1" "${@:2}"
+}
+
+# current_mode <output>: the id GetCurrentState gives its current mode.
+current_mode() {
+    python3 -c '
+import sys
+from gi.repository import Gio
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+_, monitors, _, _ = bus.call_sync(
+    "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+    "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None, 0, -1, None).unpack()
+_, modes, _ = next(m for m in monitors if m[0][0] == sys.argv[1])
+print(next(mode[0] for mode in modes if mode[6].get("is-current")))' "$1"
+}
+
+serial() {
+    dc GetCurrentState | sed -E 's/^\(uint32 ([0-9]+),.*/\1/'
+}
+
+primary_is() {
+    dc GetCurrentState | grep -qF "true, [('$1',"
+}
+
+sway -c /dev/null > "$work/sway.log" 2>&1 &
+pids+=($!)
+retry 60 compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" > /dev/null || fail "sway did not start"
+SWAYSOCK=$(compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" | head -n 1)
+export SWAYSOCK
+retry 20 swaymsg -t get_outputs > /dev/null || fail "sway IPC not ready"
+WAYLAND_DISPLAY=$(compgen -G "$XDG_RUNTIME_DIR/wayland-*" | grep -v '\.lock$' | head -n 1)
+WAYLAND_DISPLAY=${WAYLAND_DISPLAY##*/}
+[ -n "$WAYLAND_DISPLAY" ] || fail "sway created no wayland socket"
+export WAYLAND_DISPLAY
+retry 20 sh -c '[ "$(swaymsg -t get_outputs | grep -c "\"HEADLESS-")" = 3 ]' || fail "sway did not create 3 outputs"
+
+# sway 1.7 (Ubuntu jammy) cannot disable a headless output.
+swaymsg -q output HEADLESS-3 disable || true
+if outputs | grep -q "^HEADLESS-3 on"; then
+    echo "SKIP: this sway cannot disable a headless output"
+    exit 77
+fi
+swaymsg -q output HEADLESS-3 enable
+
+dbus-daemon --session --nofork --print-address=1 > "$work/bus" 2> "$work/dbus.log" &
+pids+=($!)
+retry 20 test -s "$work/bus" || fail "dbus-daemon did not start"
+DBUS_SESSION_BUS_ADDRESS=$(head -n 1 "$work/bus")
+export DBUS_SESSION_BUS_ADDRESS
+
+# The X11 session's file: HEADLESS-1 at 0,0 and HEADLESS-2 to its right,
+# turned left (GNOME's rotations are counter-clockwise, sway's "270"), both
+# at scale 2 in physical pixels, HEADLESS-3 off. Also a configuration for
+# four outputs, which must be kept as written.
+left='<transform><rotation>left</rotation><flipped>no</flipped></transform>'
+first="<configuration>$(logical 0 0 2 yes "" HEADLESS-1 2560x1440)$(logical 2560 0 2 no "$left" HEADLESS-2 1920x1080)<disabled>$(spec HEADLESS-3)</disabled></configuration>"
+# HEADLESS-4 is not plugged in yet: its spec is HEADLESS-1's, renamed.
+spec4=$(spec HEADLESS-1 | sed 's/HEADLESS-1/HEADLESS-4/')
+four="<configuration>$(logical 0 0 1 yes "" HEADLESS-1 1280x720)<logicalmonitor><x>1280</x><y>0</y><scale>1</scale><monitor>$spec4<mode><width>1024</width><height>768</height><rate>60.000</rate></mode></monitor></logicalmonitor><disabled>$(spec HEADLESS-2)$(spec HEADLESS-3)</disabled></configuration>"
+printf '<monitors version="2">\n  %s\n  %s\n</monitors>\n' "$first" "$four" > "$xml"
+
+regolith-displayd-init > /dev/null
+profiles=$(ls -A "$HOME/.config/regolith3/kanshi/profiles")
+kanshi -c "$HOME/.config/regolith3/kanshi/config" > "$work/kanshi.log" 2>&1 &
+pids+=($!)
+RUST_LOG=info regolith-displayd > "$work/displayd.log" 2>&1 &
+displayd=$!
+pids+=("$displayd")
+
+expected="HEADLESS-1 on 0,0 2.0 normal 2560x1440
+HEADLESS-2 on 1280,0 2.0 270 1920x1080
+HEADLESS-3 off"
+retry 40 outputs_are "$expected" || fail "the layout from monitors.xml was not applied at start-up: $(outputs)"
+retry 20 primary_is HEADLESS-1 || fail "GetCurrentState does not report HEADLESS-1 as primary: $(dc GetCurrentState)"
+echo "ok: at start-up, the layout from monitors.xml: 2560x1440 at scale 2, a 1920x1080 turned left beside it, HEADLESS-3 off, HEADLESS-1 primary"
+cmp -s "$xml" <(printf '<monitors version="2">\n  %s\n  %s\n</monitors>\n' "$first" "$four") \
+    || fail "applying monitors.xml changed it"
+[ "$(ls -A "$HOME/.config/regolith3/kanshi/profiles")" = "$profiles" ] || fail "applying monitors.xml saved a kanshi profile"
+echo "ok: applying monitors.xml writes nothing"
+
+# Keep a layout: HEADLESS-2 primary at 0,0 turned by transform 1, HEADLESS-1
+# to its right at scale 1. Enter at the confirmation prompt, which has the
+# keyboard once ApplyMonitorsConfig has returned (see display-config-headless).
+mode1=$(current_mode HEADLESS-1)
+mode2=$(current_mode HEADLESS-2)
+dc ApplyMonitorsConfig "$(serial)" 2 \
+    "[(0, 0, 1.0, 1, true, [('HEADLESS-2', '$mode2', @a{sv} {})]), (1080, 0, 1.0, 0, false, [('HEADLESS-1', '$mode1', @a{sv} {})])]" \
+    "@a{sv} {}" > /dev/null || fail "the persistent Apply failed"
+wtype -s 500 -k Return || fail "could not press Enter at the prompt"
+retry 40 grep -q '<x>1080</x>' "$xml" || fail "the kept layout was not recorded in monitors.xml"
+turn=$(outputs | awk '$1 == "HEADLESS-2" {print $5}')
+case "$turn" in
+    90) rotation=right ;;
+    270) rotation=left ;;
+    *) fail "transform 1 is \"$turn\" in sway" ;;
+esac
+python3 - "$xml" "$rotation" "$(spec HEADLESS-1)" "$(spec HEADLESS-2)" "$(spec HEADLESS-3)" <<'EOF' || fail "monitors.xml does not record the kept layout"
+import sys
+import xml.etree.ElementTree as ET
+
+path, rotation, *specs = sys.argv[1:]
+def key(element):
+    return tuple(element.findtext(k) for k in ("connector", "vendor", "product", "serial"))
+h1, h2, h3 = (key(ET.fromstring(s)) for s in specs)
+root = ET.parse(path).getroot()
+configs = [c for c in root.findall("configuration")
+           if sorted(key(s) for s in c.iter("monitorspec")) == sorted([h1, h2, h3])]
+assert len(configs) == 1, "%d configurations for the three outputs" % len(configs)
+config = configs[0]
+assert config.findtext("layoutmode") == "physical", config.findtext("layoutmode")
+got = {}
+for logical in config.findall("logicalmonitor"):
+    monitor = logical.find("monitor")
+    got[key(monitor.find("monitorspec"))] = (
+        logical.findtext("x"), logical.findtext("y"), logical.findtext("scale"),
+        logical.findtext("primary"), logical.findtext("transform/rotation"),
+        logical.findtext("transform/flipped"), monitor.findtext("mode/width"),
+        monitor.findtext("mode/height"))
+want = {h2: ("0", "0", "1", "yes", rotation, "no", "1920", "1080"),
+        h1: ("1080", "0", "1", None, None, None, "2560", "1440")}
+assert got == want, "%r != %r" % (got, want)
+assert [key(s) for s in config.findall("disabled/monitorspec")] == [h3], "HEADLESS-3 is not disabled"
+EOF
+grep -qF "  $four" "$xml" || fail "the configuration for four outputs was not kept as written"
+echo "ok: the kept layout is recorded in monitors.xml (transform 1 is sway's $turn, GNOME's $rotation), replacing the one for these outputs; the other is kept as written"
+
+# A new output: the four-output configuration applies, though the profile
+# kept above exists, since it is for three.
+swaymsg -q create_output
+retry 20 sh -c 'swaymsg -t get_outputs | grep -q "\"HEADLESS-4\""' || fail "sway did not create HEADLESS-4"
+expected="HEADLESS-1 on 0,0 1.0 normal 1280x720
+HEADLESS-2 off
+HEADLESS-3 off
+HEADLESS-4 on 1280,0 1.0 normal 1024x768"
+retry 40 outputs_are "$expected" || fail "the layout from monitors.xml was not applied after a hotplug: $(outputs)"
+echo "ok: plugged in HEADLESS-4: the layout monitors.xml has for the four outputs"
+
+kill -0 "$displayd" || fail "regolith-displayd exited"
+echo "PASS"

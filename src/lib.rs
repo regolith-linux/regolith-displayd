@@ -5,6 +5,7 @@ pub mod known_modes;
 pub mod labels;
 pub mod modes;
 pub mod monitor;
+pub mod monitors_xml;
 pub mod night_light;
 
 use core::fmt;
@@ -84,6 +85,10 @@ struct Confirmation {
     previous_primary: Option<PrimaryChoice>,
     profile_name: String,
     profile_buf: Vec<u8>,
+    /// The configuration applied, and the monitors it was applied to, to
+    /// record in monitors.xml if it is kept.
+    layout: Vec<MonitorApply>,
+    monitors: Vec<Monitor>,
 }
 
 /// Stores configrations, interacts with sway IPC and monitors hardware changes
@@ -302,6 +307,8 @@ impl DisplayServer {
                 previous_primary,
                 profile_name,
                 profile_buf,
+                layout: mutter_logical_monitors.clone(),
+                monitors: after.monitors.clone(),
             };
             tokio::spawn(confirmation.run(cancel_rx, ready_tx));
             ready = Some(ready_rx);
@@ -351,6 +358,14 @@ impl DisplayServer {
             primary: Arc::new(Mutex::new(None)),
         }
     }
+
+    /// The primary chosen by the last Apply, shared with
+    /// [`DisplayManager::watch_changes_with_primary`], which sets it when it
+    /// applies a configuration from monitors.xml.
+    pub fn primary_choice(&self) -> Arc<Mutex<Option<PrimaryChoice>>> {
+        Arc::clone(&self.primary)
+    }
+
     pub async fn run_server(self) -> Result<(), Box<dyn Error>> {
         info!("Starting display daemon");
         // kanshi starts after this daemon: make sure it can load the profiles,
@@ -411,6 +426,20 @@ impl DisplayManager {
         manager_obj: Arc<Mutex<DisplayManager>>,
         sway_connection: Arc<Mutex<Connection>>,
     ) -> Result<(), Box<dyn Error>> {
+        Self::watch_changes_with_primary(manager_obj, sway_connection, Arc::default()).await
+    }
+
+    /// [`DisplayManager::watch_changes`], which also applies GNOME's
+    /// monitors.xml when the daemon starts and whenever the set of connected
+    /// monitors changes (see [`DisplayManager::apply_monitors_xml`]), and
+    /// makes its primary the one `primary` remembers.
+    pub async fn watch_changes_with_primary(
+        manager_obj: Arc<Mutex<DisplayManager>>,
+        sway_connection: Arc<Mutex<Connection>>,
+        primary: Arc<Mutex<Option<PrimaryChoice>>>,
+    ) -> Result<(), Box<dyn Error>> {
+        // The monitors (GNOME's identities) monitors.xml was last looked up for.
+        let mut looked_up: Option<Vec<monitors_xml::MonitorSpec>> = None;
         loop {
             let turn = CHANGE_TURN.lock().await;
             let outputs = sway_connection.lock().await.get_outputs().await?;
@@ -437,8 +466,82 @@ impl DisplayManager {
                     }
                 }
             }
+            // The outputs sway has at start-up are the first state, not a
+            // change, so the first look counts too.
+            if changed || looked_up.is_none() {
+                let key = monitors_xml::key_of(&monitors_xml::connected(&display_info.0));
+                if looked_up.as_ref() != Some(&key) {
+                    looked_up = Some(key);
+                    let kanshi_paths = get_kanshi_paths().await?;
+                    Self::apply_monitors_xml(
+                        &manager_obj,
+                        &sway_connection,
+                        &primary,
+                        &kanshi_paths,
+                    )
+                    .await?;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
+    }
+
+    /// Apply the configuration GNOME's monitors.xml has for the connected
+    /// monitors, as the X11 session would, unless a profile saved by a kept
+    /// Apply exists for them: kanshi applies that one. Its primary becomes
+    /// the one GetCurrentState reports. Nothing is saved.
+    ///
+    /// Like an Apply, it takes the change turn, and replaces a persistent
+    /// change still awaiting an answer. If sway refuses the configuration,
+    /// the outputs go back to how they were.
+    ///
+    /// Returns an error only if sway can't be read, or MonitorsChanged
+    /// can't be emitted.
+    async fn apply_monitors_xml(
+        manager_obj: &Mutex<DisplayManager>,
+        sway_connection: &Mutex<Connection>,
+        primary: &Mutex<Option<PrimaryChoice>>,
+        kanshi_paths: &KanshiPaths,
+    ) -> Result<(), Box<dyn Error>> {
+        let turn = CHANGE_TURN.lock().await;
+        let manager = manager_obj.lock().await;
+        let (profile_name, _) = manager.kanshi_profile_name();
+        let connected = monitors_xml::connected(&manager.monitors);
+        drop(manager);
+        if kanshi_paths.profiles.join(&profile_name).exists() {
+            info!("A kanshi profile exists for these monitors: monitors.xml is not used");
+            return Ok(());
+        }
+        let Some(plan) = monitors_xml::find_configuration(&connected) else {
+            return Ok(());
+        };
+        let commands = plan.sway_commands();
+        let previous = restore_commands(&sway_connection.lock().await.get_outputs().await?);
+        if let Err(e) = run_sway(sway_connection, &commands).await {
+            error!("Error applying the configuration from monitors.xml: {e}");
+            if let Err(e) = run_sway(sway_connection, &previous).await {
+                error!("Error restoring the configuration: {e}");
+            }
+            return Ok(());
+        }
+        info!(
+            "Applied the configuration from monitors.xml: {}",
+            commands.join("; ")
+        );
+        if PENDING.lock().await.take().is_some() {
+            info!("The configuration from monitors.xml replaces the one awaiting confirmation");
+        }
+        let outputs = sway_connection.lock().await.get_outputs().await?;
+        let mut manager = manager_obj.lock().await;
+        let (monitors, logical_monitors) = manager.state_with_modes_of(&outputs).await;
+        manager.update(monitors, logical_monitors);
+        if let Some(connector) = plan.primary() {
+            *primary.lock().await = Some((monitor_set(&manager.monitors), connector.to_string()));
+        }
+        drop(manager);
+        drop(turn);
+        Self::emit_monitors_changed().await?;
+        Ok(())
     }
 
     /// The kanshi profile that applies `config` to the connected monitors:
@@ -798,7 +901,7 @@ impl Error for ServerError {
 /// entry, for the environments that don't set `$HOME`. That is what std's
 /// home_dir does on Unix (getpwuid_r); it is deprecated only because of its
 /// Windows behaviour.
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     #[allow(deprecated)]
     std::env::home_dir().filter(|home| !home.as_os_str().is_empty())
 }
@@ -893,7 +996,7 @@ const PINNED_OUTPUT: &str = "# regolith-displayd: output";
 
 /// A primary monitor chosen by an Apply: the connectors of the monitors it was
 /// made for, and the connector of the primary.
-type PrimaryChoice = (Vec<String>, String);
+pub type PrimaryChoice = (Vec<String>, String);
 
 /// The comment that records, in a kanshi profile, which output is primary.
 const PRIMARY_OUTPUT: &str = "# regolith-displayd: primary";
@@ -964,13 +1067,38 @@ fn verify_layout(config: &[MonitorApply], monitors: &[Monitor]) -> zbus::fdo::Re
             (x, y, x.saturating_add(w), y.saturating_add(h))
         })
         .collect();
+    let primaries = config.iter().filter(|logical| logical.is_primary()).count();
+    check_layout(&rects, primaries).or_else(invalid)
+}
+
+/// The layout rules of [`verify_layout`] for logical monitors at `rects`
+/// (left, top, right, bottom), `primaries` of which are primary.
+pub(crate) fn check_layout(
+    rects: &[(i32, i32, i32, i32)],
+    primaries: usize,
+) -> Result<(), &'static str> {
+    check_layout_shape(rects)?;
+    match primaries {
+        0 => Err("Config is missing primary logical"),
+        1 => Ok(()),
+        _ => Err("Config contains multiple primary logical monitors"),
+    }
+}
+
+/// The layout rules of [`verify_layout`] that don't involve the primary: no
+/// negative position, no overlap, connected through shared edges, starting
+/// at (0, 0).
+pub(crate) fn check_layout_shape(rects: &[(i32, i32, i32, i32)]) -> Result<(), &'static str> {
+    if rects.is_empty() {
+        return Err("Monitors config incomplete");
+    }
     if rects.iter().any(|r| r.0 < 0 || r.1 < 0) {
-        return invalid("Invalid logical monitor position");
+        return Err("Invalid logical monitor position");
     }
     for (i, a) in rects.iter().enumerate() {
         for b in &rects[i + 1..] {
             if a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3 {
-                return invalid("Logical monitors overlap");
+                return Err("Logical monitors overlap");
             }
         }
     }
@@ -992,16 +1120,12 @@ fn verify_layout(config: &[MonitorApply], monitors: &[Monitor]) -> zbus::fdo::Re
         }
     }
     if reached.iter().any(|r| !r) {
-        return invalid("Logical monitors not adjacent");
+        return Err("Logical monitors not adjacent");
     }
     if rects.iter().map(|r| r.0).min() != Some(0) || rects.iter().map(|r| r.1).min() != Some(0) {
-        return invalid("Logical monitors positions are offset");
+        return Err("Logical monitors positions are offset");
     }
-    match config.iter().filter(|logical| logical.is_primary()).count() {
-        0 => invalid("Config is missing primary logical"),
-        1 => Ok(()),
-        _ => invalid("Config contains multiple primary logical monitors"),
-    }
+    Ok(())
 }
 
 /// The connectors a profile names, with the description of the monitor it was
@@ -2362,6 +2486,8 @@ impl Confirmation {
             if let Err(e) = save_profile(&state, &self.profile_name, &self.profile_buf).await {
                 error!("Error saving the kept configuration: {e}");
             }
+            // The X11 session reads GNOME's monitors.xml.
+            monitors_xml::record_kept_layout(&self.layout, &self.monitors);
         } else {
             info!("Configuration not kept: reverting");
             if let Err(e) = run_sway(&self.sway_connection, &self.previous).await {

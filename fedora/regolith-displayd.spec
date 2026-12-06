@@ -15,9 +15,11 @@ BuildRequires:  rust
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  pkgconfig(glib-2.0)
 BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  fontconfig-devel
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  procps-ng
 BuildRequires:  dbus-daemon
+BuildRequires:  dejavu-sans-fonts
 %{?systemd_requires}
 
 Requires:       dejavu-sans-fonts
@@ -52,5 +54,5 @@ by providing relevant dbus bindings
 %files -f regolith-displayd.files
 
 %changelog
-* Fri Dec 04 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
+* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)

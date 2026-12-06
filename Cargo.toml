@@ -24,6 +24,9 @@ trawlcat = "0.2.3"
 smithay-client-toolkit = "0.19"
 wayland-client = "0.31"
 ab_glyph = "0.2"
+# The confirmation prompt's font lookup. 5 and 6 have the same API; 6 needs
+# Rust 1.77, so Cargo.lock keeps 5 for the toolchain above.
+yeslogic-fontconfig-sys = ">=5, <7"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rustix = { version = "1", features = ["fs"] }
 

@@ -60,8 +60,11 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-displayd-user-preset.old
 %preun -n regolith-displayd
 %systemd_user_preun regolith-init-displayd.service
 
+%postun -n regolith-displayd
+%systemd_user_postun_with_restart regolith-init-displayd.service
+
 %files -f regolith-displayd.files
 
 %changelog
-* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
+* Sun Dec 06 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)

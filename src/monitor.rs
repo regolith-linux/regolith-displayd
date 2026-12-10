@@ -188,6 +188,12 @@ impl Monitor {
         &self.description.0
     }
 
+    /// The monitor as GetCurrentState identifies it: connector, vendor,
+    /// product and serial, as sway reports them.
+    pub fn description(&self) -> &(String, String, String, String) {
+        &self.description
+    }
+
     /// How a kanshi profile names this monitor, given all the `connected`
     /// monitors: by its description ("make model serial"), which follows the
     /// monitor to any port, unless another connected monitor has the same
@@ -597,6 +603,20 @@ impl MonitorApply {
 
     pub fn position(&self) -> (i32, i32) {
         (self.x_pos, self.y_pos)
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn transform(&self) -> u32 {
+        self.transform
+    }
+
+    /// The mode this logical monitor asks for, among those of its monitor.
+    pub fn mode<'a>(&self, monitors: &'a [Monitor]) -> Option<&'a Modes> {
+        self.search_monitor(monitors)?
+            .search_modes(&self.monitors[0].1)
     }
 
     /// The size of this logical monitor in the layout, in logical pixels: the

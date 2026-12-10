@@ -37,6 +37,7 @@ async fn daemon() -> Result<(), Box<dyn Error>> {
     // Register the outputs with colord and apply their colour profiles, as
     // GNOME's compositor does, without waiting for the bus name.
     color::spawn(server.primary_monitor());
+    let primary = server.primary_choice();
     server.run_server().await.unwrap();
 
     // Apply the color plugin's Night Light temperature, as Mutter does.
@@ -44,9 +45,16 @@ async fn daemon() -> Result<(), Box<dyn Error>> {
 
     // Following sway's outputs only stops on an error, typically because
     // sway has gone away. Exit then, instead of serving outdated monitors:
-    // the service restarts the daemon, which connects to sway again.
-    if let Err(e) =
-        DisplayManager::watch_changes(manager_ref, sway_connection_ref, orientation).await
+    // the service restarts the daemon, which connects to sway again. The
+    // watcher also applies GNOME's monitors.xml at start-up and when the
+    // monitors change.
+    if let Err(e) = DisplayManager::watch_changes_with_primary(
+        manager_ref,
+        sway_connection_ref,
+        orientation,
+        primary,
+    )
+    .await
     {
         error!("Stopped following sway's outputs: {e}");
     }

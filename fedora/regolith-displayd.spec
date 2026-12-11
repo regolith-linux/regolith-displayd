@@ -24,6 +24,7 @@ BuildRequires:  dejavu-sans-fonts
 
 Requires:       dejavu-sans-fonts
 Requires:       kanshi
+Requires:       glib2
 Requires:       procps-ng
 Suggests:       gnome-control-center
 
@@ -74,5 +75,5 @@ rm -f %{_localstatedir}/lib/rpm-state/regolith-displayd-user-preset.old
 %files -f regolith-displayd.files
 
 %changelog
-* Tue Dec 08 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
+* Thu Dec 10 2026 Joseph Moon <joemoonmeta@meta.com> - 0.6.0-1
 - Initial Fedora packaging generated from debian/ (Regolith Fedora POC)

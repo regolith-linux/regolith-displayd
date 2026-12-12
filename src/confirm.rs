@@ -14,14 +14,18 @@
 //! when its time is up or when its surface is closed. The daemon owns the
 //! timeout and the configuration: the prompt only asks.
 //!
-//! The text is drawn with DejaVu Sans wherever fontconfig finds it, and
-//! otherwise with the first face in fontconfig's order for `sans-serif` that
-//! can draw it (see [`find_font`]). The font is looked up in the background
-//! while the prompt maps its surface, and the text appears once it is found.
+//! The font is the one fontconfig matches for DejaVu Sans with the prompt's
+//! characters and outlines required, the way pango or `fc-match` pick one:
+//! DejaVu Sans where it is installed, otherwise the face the system's
+//! fontconfig rules substitute for it (see [`find_font`]). The font is looked
+//! up in the background while the prompt maps its surface, and the text
+//! appears once it is found.
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use fontconfig_sys as fc;
-use fontconfig_sys::constants::{FC_FAMILY, FC_FILE, FC_INDEX};
+use fontconfig_sys::constants::{
+    FC_CHARSET, FC_FAMILY, FC_FILE, FC_INDEX, FC_OUTLINE, FC_SCALABLE,
+};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_registry,
@@ -72,7 +76,7 @@ const BACKGROUND: u32 = 0xff2b2b2b;
 const FRAME: u32 = 0xffe0e0e0;
 /// The family the text is drawn with, wherever fontconfig finds it.
 const FAMILY: &str = "DejaVu Sans";
-/// The pattern whose fontconfig order gives the faces to fall back to.
+/// What to ask fontconfig for if its match for [`FAMILY`] can't be used.
 const FALLBACK: &str = "sans-serif";
 const QUESTION: &str = "Keep these display settings?";
 const COUNTDOWN: &str = "Settings changes will revert in";
@@ -160,7 +164,7 @@ fn run(output: &str, left: Duration) -> Result<(), Box<dyn std::error::Error>> {
     let (found, font) = channel::channel();
     std::thread::spawn(move || {
         let font = FontConfig::system()
-            .and_then(|config| find_font(|pattern| config.faces(pattern)))
+            .and_then(|config| find_font(|pattern| config.best(pattern)))
             .map(|(_, font)| font);
         let _ = found.send(font);
     });
@@ -327,40 +331,47 @@ impl FontConfig {
         NonNull::new(unsafe { fc::FcInitLoadConfigAndFonts() }).map(FontConfig)
     }
 
-    /// The faces for `pattern`, best match first, as `fc-match -a` lists
-    /// them. Faces without a file are left out.
-    fn faces(&self, pattern: &str) -> Vec<Candidate> {
-        let Ok(name) = CString::new(pattern) else {
-            return Vec::new();
-        };
+    /// fontconfig's best match for `pattern`, as `fc-match` gives it, with
+    /// the prompt's characters, outlines and a scalable face asked for. None
+    /// if there is no match, or no file for it.
+    fn best(&self, pattern: &str) -> Option<Candidate> {
+        let name = CString::new(pattern).ok()?;
         let config = self.0.as_ptr();
-        let mut faces = Vec::new();
-        // SAFETY: every pattern and font set is used only while it is alive
-        // and destroyed once, and the strings read from a pattern are copied
-        // before it is destroyed.
+        // SAFETY: every pattern and character set is used only while it is
+        // alive and destroyed once (a pattern keeps its own reference to a
+        // character set added to it), and the values read from the match are
+        // copied before it is destroyed.
         unsafe {
             let pattern = fc::FcNameParse(name.as_ptr().cast());
             if pattern.is_null() {
-                return faces;
+                return None;
             }
+            let text = fc::FcCharSetCreate();
+            if text.is_null() {
+                fc::FcPatternDestroy(pattern);
+                return None;
+            }
+            for c in prompt_text().chars() {
+                fc::FcCharSetAddChar(text, c as fc::FcChar32);
+            }
+            fc::FcPatternAddCharSet(pattern, FC_CHARSET.as_ptr(), text);
+            fc::FcPatternAddBool(pattern, FC_OUTLINE.as_ptr(), 1);
+            fc::FcPatternAddBool(pattern, FC_SCALABLE.as_ptr(), 1);
             fc::FcConfigSubstitute(config, pattern, fc::FcMatchPattern);
             fc::FcDefaultSubstitute(pattern);
             let mut result = fc::FcResultNoMatch;
-            let sorted = fc::FcFontSort(config, pattern, 0, ptr::null_mut(), &mut result);
-            if let Some(set) = sorted.as_ref() {
-                let count = usize::try_from(set.nfont).unwrap_or(0);
-                for i in 0..if set.fonts.is_null() { 0 } else { count } {
-                    let font = fc::FcFontRenderPrepare(config, pattern, *set.fonts.add(i));
-                    if !font.is_null() {
-                        faces.extend(candidate(font));
-                        fc::FcPatternDestroy(font);
-                    }
-                }
-                fc::FcFontSetSortDestroy(sorted);
-            }
+            let font = fc::FcFontMatch(config, pattern, &mut result);
+            let found = if font.is_null() {
+                None
+            } else {
+                let found = candidate(font, text);
+                fc::FcPatternDestroy(font);
+                found
+            };
+            fc::FcCharSetDestroy(text);
             fc::FcPatternDestroy(pattern);
+            found
         }
-        faces
     }
 }
 
@@ -371,12 +382,18 @@ impl Drop for FontConfig {
     }
 }
 
-/// The face that `font`, a pattern fontconfig prepared, describes.
+/// Every character the prompt shows.
+fn prompt_text() -> String {
+    format!("{QUESTION}{COUNTDOWN}0123456789seconds{HINT}")
+}
+
+/// The face that `font`, a match fontconfig made, describes. `text` is the
+/// prompt's character set, to tell whether the face covers all of it.
 ///
 /// # Safety
 ///
-/// `font` must be a valid pattern.
-unsafe fn candidate(font: *mut fc::FcPattern) -> Option<Candidate> {
+/// `font` must be a valid pattern and `text` a valid character set.
+unsafe fn candidate(font: *mut fc::FcPattern, text: *const fc::FcCharSet) -> Option<Candidate> {
     let string = |object: &CStr, n| {
         let mut value = ptr::null_mut();
         let found = fc::FcPatternGetString(font, object.as_ptr(), n, &mut value);
@@ -390,14 +407,25 @@ unsafe fn candidate(font: *mut fc::FcPattern) -> Option<Candidate> {
         .map_while(|n| string(FC_FAMILY, n))
         .map(|family| String::from_utf8_lossy(&family).into_owned())
         .collect();
+    let mut outline = 0;
+    let outline = fc::FcPatternGetBool(font, FC_OUTLINE.as_ptr(), 0, &mut outline)
+        == fc::FcResultMatch
+        && outline != 0;
+    let mut charset = ptr::null_mut();
+    let covers = fc::FcPatternGetCharSet(font, FC_CHARSET.as_ptr(), 0, &mut charset)
+        == fc::FcResultMatch
+        && !charset.is_null()
+        && fc::FcCharSetIsSubset(text, charset) != 0;
     Some(Candidate {
         file: PathBuf::from(OsString::from_vec(file)),
         index: u32::try_from(index).unwrap_or(0),
         families,
+        outline,
+        covers,
     })
 }
 
-/// A face that fontconfig lists.
+/// A face that fontconfig matched.
 #[derive(Debug, Clone, PartialEq)]
 struct Candidate {
     file: PathBuf,
@@ -405,41 +433,37 @@ struct Candidate {
     /// bits, a named instance of a variable font in the high ones.
     index: u32,
     families: Vec<String>,
+    /// Whether the face has outlines (it isn't a bitmap face).
+    outline: bool,
+    /// Whether the face has every character of the prompt, by fontconfig's
+    /// account of its character set.
+    covers: bool,
 }
 
 impl Candidate {
-    /// The face, if it can draw all of the prompt's text.
+    /// The face, if it is an outline face with all of the prompt's
+    /// characters and its file loads.
     fn load(&self) -> Option<FontVec> {
+        if !(self.outline && self.covers) {
+            return None;
+        }
         let data = std::fs::read(&self.file).ok()?;
         // A named instance is drawn at the font's default coordinates.
-        let font = FontVec::try_from_vec_and_index(data, self.index & 0xffff).ok()?;
-        can_draw(&font).then_some(font)
+        FontVec::try_from_vec_and_index(data, self.index & 0xffff).ok()
     }
 }
 
-/// The font for the prompt's text: the first face of DejaVu Sans that can
-/// draw it, in fontconfig's order for the family, or else the first face in
-/// fontconfig's order for `sans-serif` that can. `list` gives the faces for
-/// a pattern, as [`FontConfig::faces`] does. Bitmap faces, faces without
-/// outlines and faces that lack a character of the text are passed over.
-fn find_font(list: impl Fn(&str) -> Vec<Candidate>) -> Option<(PathBuf, FontVec)> {
+/// The font for the prompt's text: fontconfig's match for DejaVu Sans (so
+/// DejaVu Sans where it is installed, and otherwise what the system's
+/// fontconfig rules put in its place), or, if that face lacks outlines or a
+/// character of the text, or its file doesn't load, fontconfig's match for
+/// `sans-serif`. `best` gives the match for a pattern, as
+/// [`FontConfig::best`] does.
+fn find_font(best: impl Fn(&str) -> Option<Candidate>) -> Option<(PathBuf, FontVec)> {
     let load = |c: Candidate| c.load().map(|font| (c.file, font));
-    list(FAMILY)
-        .into_iter()
-        .filter(|c| c.families.iter().any(|f| f == FAMILY))
-        .find_map(load)
-        .or_else(|| list(FALLBACK).into_iter().find_map(load))
-}
-
-/// Whether `font` has a glyph for every character the prompt shows. Without
-/// one, the character would be drawn as the face's missing-glyph box, or not
-/// at all. The space needs a glyph too, but no outline.
-fn can_draw(font: &impl Font) -> bool {
-    let text = format!("{QUESTION}{COUNTDOWN}0123456789seconds{HINT}");
-    text.chars().all(|c| {
-        let id = font.glyph_id(c);
-        id.0 != 0 && (c.is_whitespace() || font.outline(id).is_some())
-    })
+    best(FAMILY)
+        .and_then(load)
+        .or_else(|| best(FALLBACK).and_then(load))
 }
 
 /// Draw `text` in light grey on the background, with its top at `top`.
@@ -722,104 +746,97 @@ mod tests {
     }
 
     /// The file of fontconfig's best match for `pattern` on this system, if
-    /// fontconfig and a font of `family` are there.
+    /// fontconfig and a usable face of `family` are there.
     fn system_font(pattern: &str, family: &str) -> Option<PathBuf> {
-        let found = FontConfig::system()?.faces(pattern).into_iter().next()?;
-        found
-            .families
-            .iter()
-            .any(|f| f == family)
-            .then_some(found.file)
+        let found = FontConfig::system()?.best(pattern)?;
+        (found.families.iter().any(|f| f == family) && found.load().is_some()).then_some(found.file)
     }
 
-    /// The file of a face on this system, of another family than DejaVu Sans,
-    /// that can draw the prompt's text.
-    fn other_system_font() -> Option<PathBuf> {
-        FontConfig::system()?
-            .faces("monospace")
-            .into_iter()
-            .filter(|c| !c.families.iter().any(|f| f == FAMILY))
-            .find(|c| c.load().is_some())
-            .map(|c| c.file)
-    }
+    /// A pattern and the face fontconfig matches for it: the face's family,
+    /// file, whether it has outlines and whether it covers the prompt's
+    /// characters.
+    type Matched<'a> = (&'a str, (&'a str, &'a PathBuf, bool, bool));
 
-    /// A fontconfig stand-in that answers `answers` for their patterns.
-    fn listing(answers: &[(&str, &[(&str, &PathBuf)])]) -> impl Fn(&str) -> Vec<Candidate> {
-        let answers: Vec<(String, Vec<Candidate>)> = answers
+    /// A fontconfig stand-in that gives `answers` for their patterns.
+    fn matching(answers: &[Matched]) -> impl Fn(&str) -> Option<Candidate> {
+        let answers: Vec<(String, Candidate)> = answers
             .iter()
-            .map(|(pattern, faces)| {
-                let faces = faces
-                    .iter()
-                    .map(|(family, file)| Candidate {
-                        file: file.to_path_buf(),
-                        index: 0,
-                        families: vec![family.to_string()],
-                    })
-                    .collect();
-                (pattern.to_string(), faces)
+            .map(|(pattern, (family, file, outline, covers))| {
+                let face = Candidate {
+                    file: file.to_path_buf(),
+                    index: 0,
+                    families: vec![family.to_string()],
+                    outline: *outline,
+                    covers: *covers,
+                };
+                (pattern.to_string(), face)
             })
             .collect();
         move |pattern| {
             answers
                 .iter()
                 .find(|(p, _)| p == pattern)
-                .map(|(_, faces)| faces.clone())
-                .unwrap_or_default()
+                .map(|(_, face)| face.clone())
         }
     }
 
     #[test]
-    fn dejavu_sans_comes_first_and_unusable_faces_are_passed_over() {
-        let (Some(sans), Some(other)) = (
+    fn fontconfig_s_match_is_used_unless_it_is_unusable() {
+        let (Some(sans), Some(mono)) = (
             system_font("DejaVu Sans", "DejaVu Sans"),
-            other_system_font(),
+            system_font("DejaVu Sans Mono", "DejaVu Sans Mono"),
         ) else {
-            eprintln!("note: fc-match, DejaVu Sans or another font is missing, not checked");
+            eprintln!("note: fontconfig or DejaVu Sans (Mono) is missing, not checked");
             return;
         };
         let missing = PathBuf::from("/nonexistent/font.ttf");
         let not_a_font = PathBuf::from("/proc/self/cmdline");
+        fn found(answers: &[Matched]) -> Option<PathBuf> {
+            find_font(matching(answers)).map(|(file, _)| file)
+        }
 
-        // DejaVu Sans, although fontconfig puts another family first for
-        // sans-serif.
-        let list = listing(&[
-            ("DejaVu Sans", &[("DejaVu Sans", &sans)]),
-            ("sans-serif", &[("Other", &other), ("DejaVu Sans", &sans)]),
-        ]);
-        assert_eq!(find_font(list).map(|(file, _)| file), Some(sans.clone()));
+        // fontconfig's match for DejaVu Sans, whatever it is: DejaVu Sans
+        // where it is installed, or the face fontconfig puts in its place.
+        assert_eq!(
+            found(&[
+                ("DejaVu Sans", ("DejaVu Sans", &sans, true, true)),
+                ("sans-serif", ("Other", &mono, true, true)),
+            ]),
+            Some(sans.clone())
+        );
+        assert_eq!(
+            found(&[
+                ("DejaVu Sans", ("Substitute", &mono, true, true)),
+                ("sans-serif", ("DejaVu Sans", &sans, true, true)),
+            ]),
+            Some(mono.clone())
+        );
 
-        // A DejaVu Sans that can't be loaded counts as none: then the first
-        // face for sans-serif that loads, in fontconfig's order.
-        let list = listing(&[
-            (
-                "DejaVu Sans",
-                &[("DejaVu Sans", &missing), ("DejaVu Sans", &not_a_font)],
-            ),
-            (
-                "sans-serif",
-                &[
-                    ("Missing", &missing),
-                    ("Bogus", &not_a_font),
-                    ("Other", &other),
-                ],
-            ),
-        ]);
-        assert_eq!(find_font(list).map(|(file, _)| file), Some(other.clone()));
-
-        // What fontconfig substitutes for DejaVu Sans isn't DejaVu Sans.
-        let list = listing(&[
-            ("DejaVu Sans", &[("Other", &other)]),
-            ("sans-serif", &[("DejaVu Sans", &sans)]),
-        ]);
-        assert_eq!(find_font(list).map(|(file, _)| file), Some(sans));
+        // A match without outlines, without all of the prompt's characters,
+        // or whose file doesn't load: then fontconfig's match for sans-serif.
+        for unusable in [
+            ("DejaVu Sans", &mono, false, true),
+            ("DejaVu Sans", &mono, true, false),
+            ("DejaVu Sans", &missing, true, true),
+            ("DejaVu Sans", &not_a_font, true, true),
+        ] {
+            assert_eq!(
+                found(&[
+                    ("DejaVu Sans", unusable),
+                    ("sans-serif", ("Other", &sans, true, true)),
+                ]),
+                Some(sans.clone()),
+                "{unusable:?}"
+            );
+        }
 
         // Nothing usable, or no fontconfig at all.
-        let list = listing(&[
-            ("DejaVu Sans", &[]),
-            ("sans-serif", &[("Missing", &missing)]),
-        ]);
-        assert!(find_font(list).is_none());
-        assert!(find_font(|_| Vec::new()).is_none());
+        assert!(found(&[
+            ("DejaVu Sans", ("DejaVu Sans", &missing, true, true)),
+            ("sans-serif", ("Other", &mono, true, false)),
+        ])
+        .is_none());
+        assert!(find_font(|_| None).is_none());
     }
 
     #[test]
@@ -829,7 +846,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!("displayd-font-test-{}", std::process::id()));
-        // The faces fontconfig finds for `FAMILY` and `FALLBACK` with a
+        // fontconfig's matches for `FAMILY` and `FALLBACK` with a
         // configuration that knows only the fonts in `fonts`, and the font.
         let only_in = |fonts: &str| {
             let config = dir.join(format!("{fonts}.conf"));
@@ -845,8 +862,8 @@ mod tests {
             .unwrap();
             let config =
                 FontConfig::from_file(&config).expect("fontconfig reads the configuration");
-            let faces = [FAMILY, FALLBACK].map(|pattern| config.faces(pattern));
-            let font = find_font(|pattern| config.faces(pattern)).map(|(file, _)| file);
+            let faces = [FAMILY, FALLBACK].map(|pattern| config.best(pattern));
+            let font = find_font(|pattern| config.best(pattern)).map(|(file, _)| file);
             (faces, font)
         };
         // Fedora's layout, which the prompt used to miss.
@@ -863,17 +880,20 @@ mod tests {
         let (no_faces, none) = only_in("empty");
         std::fs::remove_dir_all(&dir).unwrap();
 
-        // fontconfig gives the face's file, index and families, for the
-        // family and for what it falls back to.
+        // fontconfig gives the face's file, index and families, and says it
+        // has outlines and every character of the prompt, for the family and
+        // for what it falls back to.
         let face = Candidate {
             file: fedora.clone(),
             index: 0,
             families: vec![FAMILY.into()],
+            outline: true,
+            covers: true,
         };
-        assert_eq!(faces, [[face.clone()], [face]]);
+        assert_eq!(faces, [Some(face.clone()), Some(face)]);
         assert_eq!(found, Some(fedora));
         assert_eq!(found_odd, Some(odd));
-        assert_eq!(no_faces, [[], []]);
+        assert_eq!(no_faces, [None, None]);
         assert!(none.is_none());
     }
 }

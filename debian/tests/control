@@ -25,3 +25,7 @@ Restrictions: allow-stderr, skippable
 Tests: auto-rotation-headless
 Depends: @, dbus, dconf-gsettings-backend, gcc, gnome-settings-daemon-common, kanshi, libc6-dev, libglib2.0-bin, procps, python3, python3-gi, sway
 Restrictions: allow-stderr, skippable
+
+Tests: xwayland-primary-headless
+Depends: @, dbus, kanshi, libglib2.0-bin, procps, python3, sway, wtype, x11-utils, x11-xserver-utils, xwayland
+Restrictions: allow-stderr, skippable

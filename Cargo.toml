@@ -31,6 +31,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
 x11rb = { version = "0.13", features = ["randr"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 nix = "0.23"

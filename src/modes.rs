@@ -99,6 +99,10 @@ impl Modes {
     pub fn height(&self) -> i32 {
         self.height
     }
+    /// The refresh rate in Hz (0 when sway reports none).
+    pub fn refresh_rate(&self) -> f64 {
+        self.refresh_rate
+    }
     pub fn is_current_mode(actual: &SwayMode, current: &SwayMode) -> bool {
         current.height == actual.height
             && current.width == actual.width

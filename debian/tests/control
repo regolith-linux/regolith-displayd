@@ -1,5 +1,5 @@
-Tests: display-config-headless display-hotplug-headless display-state-headless
-Depends: @, dbus, kanshi, libglib2.0-bin, procps, python3, sway, wtype
+Tests: display-config-headless display-hotplug-headless display-state-headless monitors-xml-headless
+Depends: @, dbus, kanshi, libglib2.0-bin, procps, python3, python3-gi, sway, wtype
 Restrictions: allow-stderr, skippable
 
 Tests: sway-restart-headless

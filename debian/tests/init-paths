@@ -142,6 +142,22 @@ for home in "${homes[@]}"; do
     check_home "$home"
 done
 
+# The syntax comes from kanshi itself, not from the package database, which
+# may describe another kanshi or be missing: a dpkg that claims either kanshi
+# version changes nothing.
+for claim in 1.5.0 1.9.0; do
+    mkdir -p "$work/dpkg-$claim"
+    printf '#!/bin/sh\necho %s\n' "$claim" > "$work/dpkg-$claim/dpkg-query"
+    # dpkg --compare-versions <claim> lt 1.6~
+    if [ "$claim" = 1.5.0 ]; then
+        printf '#!/bin/sh\nexit 0\n' > "$work/dpkg-$claim/dpkg"
+    else
+        printf '#!/bin/sh\nexit 1\n' > "$work/dpkg-$claim/dpkg"
+    fi
+    chmod +x "$work/dpkg-$claim/dpkg-query" "$work/dpkg-$claim/dpkg"
+    PATH="$work/dpkg-$claim:$PATH" check_home "dpkg says $claim"
+done
+
 # An unquoted configuration that an earlier version wrote is replaced.
 legacy="$work/homes/legacy home"
 mkdir -p "$legacy/.config/regolith3/kanshi"
